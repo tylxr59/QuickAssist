@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.4.1
+
+- Updated QuickAssist for Pebble's new app permissions: it declares the network access it needs to reach Home Assistant, and the Pebble app asks you to allow it when you install.
+
 ## 1.4.0
 
 - Added haptic feedback when a request finishes: one short tap when a reply arrives, and two taps when a request fails or times out.

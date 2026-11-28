@@ -87,6 +87,7 @@ Exiting and reopening starts a fresh conversation. Saving settings also resets c
 
 ## 🩺 Troubleshooting
 
+- **Network permission:** QuickAssist needs **Internet** access to reach Home Assistant, or **Local network** if Home Assistant is on your home network. The Pebble app asks when you install QuickAssist; if you declined, allow it on QuickAssist's page in the Pebble app.
 - **Setup instructions:** enter URL/token, tap Connect, select an assistant, and save.
 - **Authentication failed:** replace an invalid or revoked token, tap Connect, select an assistant, and save.
 - **No assistants / permissions:** configure a voice assistant in HA and check that the token's user can list and run pipelines.

@@ -1,6 +1,6 @@
 {
   "name": "quickassist",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "private": true,
   "author": "tylxr59",
   "license": "MIT",
@@ -21,6 +21,16 @@
     "enableMultiJS": true,
     "capabilities": [
       "configurable"
+    ],
+    "usesPermissions": [
+      {
+        "name": "Internet",
+        "reason": "Sends your requests to the Home Assistant server you set in settings."
+      },
+      {
+        "name": "LocalNetwork",
+        "reason": "Reaches Home Assistant if it's on your home network."
+      }
     ],
     "targetPlatforms": [
       "emery"
