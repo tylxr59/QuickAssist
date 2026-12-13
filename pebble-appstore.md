@@ -1,6 +1,8 @@
 # Pebble Appstore Listing
 
-Status: Not yet published
+Status: Published
+
+Listing: [QuickAssist on the Pebble Appstore](https://apps.repebble.com/9c105d58803741d5b9ec03af)
 
 Keep this file synchronized with the listing copy so Pebble Appstore text changes remain visible in version history.
 

@@ -5,12 +5,20 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const {spawnSync} = require('node:child_process');
+const settingsPage = require('../src/pkjs/settings-page');
+
 function chromium() {
   const candidates = [process.env.CHROMIUM_BIN, '/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome'];
   const cache = path.join(os.homedir(), '.cache/ms-playwright');
   if (fs.existsSync(cache)) for (const folder of fs.readdirSync(cache)) if (folder.startsWith('chromium-')) candidates.push(path.join(cache, folder, 'chrome-linux64/chrome'));
   return candidates.find(p => p && fs.existsSync(p));
 }
+
+function decodeDataUrl(url) {
+  assert.ok(url.startsWith('data:text/html;charset=utf-8,'), 'Expected UTF-8 HTML data URI');
+  return decodeURIComponent(url.slice('data:text/html;charset=utf-8,'.length));
+}
+
 test('actual HA client and reply transfer work with Chromium native timers', {skip: !chromium()}, () => {
   const sources = {};
   for (const name of ['ha', 'protocol', 'timers']) sources['./' + name] = fs.readFileSync(path.join(__dirname, '../src/pkjs', name + '.js'), 'utf8');
@@ -40,7 +48,7 @@ test('actual HA client and reply transfer work with Chromium native timers', {sk
       client.perform(settings, null, function(err) {check(/Authentication failed/.test(err.message), 'Authentication failure'); completed++;});
       receive(sockets[1], {type:'auth_invalid'});
       var sent = [], t = new (load('./protocol').Transfer)(function(m){sent.push(m);}, null, function(){throw new Error('Transfer failure');});
-      t.start(1, 'a'.repeat(900)); t.ack(1,0); t.ack(1,1); t.ack(1,2);
+      t.start(1, 'a'.repeat(4000)); t.ack(1,0); t.ack(1,1); t.ack(1,2);
       check(sent.length === 3 && !t.active, 'Transfer completion');
       t.start(2,'cancel'); t.cancel();
       client.perform(settings, null, function(err) {
@@ -55,8 +63,20 @@ test('actual HA client and reply transfer work with Chromium native timers', {sk
   assert.match(result.stdout, /<body>BROWSER_PASS<\/body>/);
 });
 
-test('real Clay onboarding connects, populates and validates without closing the page', {skip: !chromium()}, () => {
-  const page = require('./helpers/clay-page')();
+function runRenderedPage(page, mock, scenario, query = '') {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quickassist-settings-'));
+  try {
+    const filename = path.join(dir, 'settings.html');
+    fs.writeFileSync(filename, page.replace('<head>', '<head>' + mock).replace('</body>', scenario + '</body>'));
+    const result = spawnSync(chromium(), ['--headless', '--no-sandbox', '--disable-gpu', '--virtual-time-budget=12000', '--dump-dom', 'file://' + filename + query], {encoding: 'utf8', timeout: 30000, maxBuffer: 4 * 1024 * 1024});
+    assert.ifError(result.error); assert.equal(result.status, 0);
+    const outcome = result.stdout.match(/<body>ONBOARDING_(PASS|FAIL: [^<]*)<\/body>/);
+    assert.equal(outcome && outcome[1], 'PASS', outcome ? outcome[1] : 'Settings page did not finish; inspect generated settings page.');
+  } finally {fs.rmSync(dir, {recursive: true, force: true});}
+}
+
+test('generated settings page connects, populates, validates, and builds safe close URL without Clay', {skip: !chromium()}, () => {
+  const page = decodeDataUrl(settingsPage.buildUrl({}, []));
   const mock = `<script>
     window.testMode = 'success'; window.calls = [];
     window.WebSocket = function() {
@@ -79,7 +99,7 @@ test('real Clay onboarding connects, populates and validates without closing the
         var idle=document.querySelector('input[type=range]');
         check(idle && idle.value==='30' && idle.min==='5' && idle.max==='300' && idle.step==='5','Inactivity setting defaults and bounds');
         idle.value='60';idle.dispatchEvent(new Event('change',{bubbles:true}));
-        check(idle.value==='60','Custom inactivity setting');
+        check(idle.value==='60' && document.getElementById('idle-val').textContent==='60 s','Custom inactivity setting and readout');
         function edit(node,value){node.value=value;node.dispatchEvent(new Event('input',{bubbles:true}));}
         check(save.disabled,'Initial save disabled');
         edit(url,'https://ha.test');edit(token,'fixture'); connect.click();
@@ -108,26 +128,19 @@ test('real Clay onboarding connects, populates and validates without closing the
   runRenderedPage(page, mock, scenario);
 });
 
-function runRenderedPage(page, mock, scenario) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quickassist-clay-'));
-  try {
-    const filename = path.join(dir, 'settings.html');
-    fs.writeFileSync(filename, page.replace('<head>', '<head>' + mock).replace('</body>', scenario + '</body>'));
-    const result = spawnSync(chromium(), ['--headless', '--no-sandbox', '--disable-gpu', '--virtual-time-budget=12000', '--dump-dom', 'file://' + filename], {encoding: 'utf8', timeout: 30000, maxBuffer: 4 * 1024 * 1024});
-    assert.ifError(result.error); assert.equal(result.status, 0);
-    const outcome = result.stdout.match(/<body>ONBOARDING_(PASS|FAIL: [^<]*)<\/body>/);
-    assert.equal(outcome && outcome[1], 'PASS', outcome ? outcome[1] : 'Settings page did not finish; inspect generated Clay page.');
-  } finally {fs.rmSync(dir, {recursive: true, force: true});}
-}
-
-test('existing settings reconnect in place, preserve selection and allow clearing credentials', {skip: !chromium()}, () => {
-  const page = require('./helpers/clay-page')({url: 'https://ha.test', token: 'fixture', pipeline: 'p1'}, [{id:'p1',name:'AI'}]);
+test('existing mobile settings reconnect in place, escape script tags, validate return_to, and allow clearing credentials', {skip: !chromium()}, () => {
+  const page = decodeDataUrl(settingsPage.buildUrl(
+    {url: 'https://ha.test', token: 'fixture</script><script>evil()', pipeline: 'p1', idleTimeout: 45},
+    [{id: 'p1', name: 'AI </script>'}]
+  ));
+  assert.ok(!page.includes('fixture</script>'), 'Embedded JSON must escape < to prevent script breakout');
+  // Test return_to allowlist directly: evil external return_to must be rejected and fall back to pebblejs://close#
   const mock = `<script>
     window.WebSocket = function() {
       var self = this; this.close = function() {};
       this.send = function(s) {
         var m = JSON.parse(s);
-        setTimeout(function(){self.onmessage({data: JSON.stringify(m.type==='auth'?{type:'auth_ok'}:{id:1,type:'result',success:true,result:{pipelines:[{id:'p1',name:'AI'}]}})});},0);
+        setTimeout(function(){self.onmessage({data: JSON.stringify(m.type==='auth'?{type:'auth_ok'}:{id:1,type:'result',success:true,result:{pipelines:[{id:'p1',name:'AI \\u003c/script>'}]}})});},0);
       };
       setTimeout(function(){self.onmessage({data:'{"type":"auth_required"}'});},0);
     };
@@ -143,5 +156,36 @@ test('existing settings reconnect in place, preserve selection and allow clearin
       }catch(e){document.body.textContent='ONBOARDING_FAIL: '+e.message;}
     },100);
   </script>`;
-  runRenderedPage(page, mock, scenario);
+  runRenderedPage(page, mock, scenario, '?return_to=' + encodeURIComponent('https://evil.test/steal?'));
+});
+
+test('form submit redirects to allowed localhost /close? target and rejects external return_to targets', {skip: !chromium()}, () => {
+  const html = decodeDataUrl(settingsPage.buildUrl({url: 'https://ha.test', token: 'secret', pipeline: 'p1', idleTimeout: 60}, [{id: 'p1', name: 'AI'}]));
+  // Intercept location navigation cleanly by rewriting window.location.href assignment in a copy for verification
+  const instrumented = html.replace('window.location.href=', 'window.__redirected=');
+  const mock = `<script>
+    window.WebSocket = function() {
+      var self = this; this.close = function() {};
+      this.send = function(s) {
+        var m = JSON.parse(s);
+        setTimeout(function(){self.onmessage({data: JSON.stringify(m.type==='auth'?{type:'auth_ok'}:{id:1,type:'result',success:true,result:{pipelines:[{id:'p1',name:'AI'}]}})});},0);
+      };
+      setTimeout(function(){self.onmessage({data:'{"type":"auth_required"}'});},0);
+    };
+  </script>`;
+  const checkTarget = (expectedPrefix) => `<script>
+    setTimeout(function(){
+      try {
+        document.getElementById('main-form').dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}));
+        var redir = window.__redirected || '';
+        if (redir.indexOf(${JSON.stringify(expectedPrefix)}) !== 0) throw new Error('Unexpected redirect: ' + redir);
+        var payload = JSON.parse(decodeURIComponent(redir.slice(${expectedPrefix.length})));
+        if (payload.Url !== 'https://ha.test' || payload.Token !== 'secret' || payload.Pipeline !== 'p1' || payload.IdleTimeout !== 60) throw new Error('Bad payload');
+        document.body.textContent='ONBOARDING_PASS';
+      }catch(e){document.body.textContent='ONBOARDING_FAIL: '+e.message;}
+    },100);
+  </script>`;
+  runRenderedPage(instrumented, mock, checkTarget('http://localhost:54321/close?'), '?return_to=' + encodeURIComponent('http://localhost:54321/close?'));
+  runRenderedPage(instrumented, mock, checkTarget('pebblejs://close#'), '?return_to=' + encodeURIComponent('https://evil.test/close?'));
+  runRenderedPage(instrumented, mock, checkTarget('pebblejs://close#'), '');
 });

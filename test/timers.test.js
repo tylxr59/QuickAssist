@@ -44,7 +44,7 @@ test('default transfer timers start, acknowledge and cancel with browser receive
   const {load, context} = browserRuntime();
   const sent = [];
   const t = new (load('protocol').Transfer)(m => sent.push(m), null, () => assert.fail('transfer failed'));
-  t.start(1, 'a'.repeat(900)); t.ack(1, 0); t.ack(1, 1); t.ack(1, 2);
+  t.start(1, 'a'.repeat(4000)); t.ack(1, 0); t.ack(1, 1); t.ack(1, 2);
   assert.equal(sent.length, 3); assert.equal(vm.runInContext('pending.size', context), 0);
   t.start(2, 'next'); t.cancel(); assert.equal(vm.runInContext('pending.size', context), 0);
 });

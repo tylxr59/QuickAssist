@@ -2,7 +2,7 @@
 
 ## Stack
 
-Pebble Time 2 (`emery`) watchapp: native C UI and `DictationSession` (`src/c/`) + PebbleKitJS Home Assistant WebSocket client and `@rebble/clay` settings (`src/pkjs/`).
+Pebble Time 2 (`emery`) watchapp: native C UI and `DictationSession` (`src/c/`) + PebbleKitJS Home Assistant WebSocket client and self-contained HTML settings page (`src/pkjs/`).
 
 ## Commands
 
@@ -21,12 +21,14 @@ npm run --silent release:notes -- <version>
 - **Startup dictation & readiness race.** Dictation starts immediately on launch in parallel with the `HELLO`/`CONFIG` handshake. If dictation finishes before `CONFIG` arrives, the watch holds the transcript until the first ready `CONFIG` arrives. Duplicate ready `CONFIG` messages for the same revision must NOT cancel or restart active dictation; unready configs, settings changes, and startup timeouts discard held transcripts.
 - **Never auto-retry uncertain commands.** HA commands can actuate real physical devices. On timeout or disconnect, surface an error and never silently resend.
 - **Advance `RequestId` on errors and settings changes.** Late replies for older request IDs must be ignored so they never overwrite current UI.
-- **Clay settings Connect vs Save.** The settings page uses a serialized HA client factory to connect and populate the assistant picker inline without closing or saving. Nothing is persisted until Save, after which PKJS re-validates the chosen pipeline and resets conversation state.
-- **AppMessage protocol.** Keys are explicit in `package.json` (`HELLO=0`, `CONFIG=1`, `COMMAND=2`, `CHUNK=3`, `ERROR=4`, `ACK=5`). PKJS accepts both numeric and named keys. Keep limits enforced: 1,024 UTF-8 byte transcripts, ~8 KB chunked replies with visible truncation marker.
+- **Settings page Connect vs Save.** The self-contained settings page (`src/pkjs/settings-page.js`) uses a serialized HA client factory to connect and populate the assistant picker inline without closing or saving. Nothing is persisted until Save, after which PKJS re-validates the chosen pipeline and resets conversation state.
+- **AppMessage protocol.** Keys are explicit in `package.json` (`HELLO=0`, `CONFIG=1`, `COMMAND=2`, `CHUNK=3`, `ERROR=4`, `ACK=5`, `WARM=6`). PKJS accepts both numeric and named keys. Keep limits enforced: 1,024 UTF-8 byte transcripts, ~8 KB chunked replies with visible truncation marker.
 - **UI references.** See `docs/ui-design.md` when touching watch layout.
 
 ## Releases
 
 1. Bump `version` in `package.json` and add the matching section to `CHANGELOG.md`.
 2. Push a matching `v<version>` tag. CI runs tests, builds the PBW, and publishes a GitHub Release with the `CHANGELOG.md` entry plus generated notes.
-3. To rebuild an existing tag, run **Actions → Release PBW → Run workflow** with that tag. Never reuse tags for new code.
+3. **Publish every new GitHub release to the Pebble Appstore by default** unless the user requests GitHub only. Download the tagged GitHub PBW, check its version and UUID, and confirm the signed-in developer owns the [existing listing](pebble-appstore.md). Use `pebble publish --pbw` with that exact file, `--is-published`, and `--release-notes` from the matching changelog entry. Preserve existing screenshots.
+4. Verify the version in the dashboard and on the public download page. [Pebble caches listings for up to ten minutes](https://developer.repebble.com/guides/appstore-publishing/publishing-an-app/). If the dashboard already shows the release, recheck the public listing without uploading again. Report both release links and any remaining delay.
+5. To rebuild an existing tag, run **Actions → Release PBW → Run workflow** with that tag. Never reuse tags for new code.

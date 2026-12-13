@@ -2,26 +2,31 @@
 
 #define MAX_TRANSCRIPT 1024
 #define MAX_REPLY 8192
+#define MAX_INT32 0x7FFFFFFFu
+#define PERSIST_KEY_SESSION 1
 #define SCREEN_WIDTH 200
 #define TEXT_INSET 16
 #define TEXT_WIDTH 168
 #define VIEW_TOP 28
 #define VIEW_HEIGHT 140
-enum { HELLO, CONFIG, COMMAND, CHUNK, ERROR, ACK };
+enum { HELLO, CONFIG, COMMAND, CHUNK, ERROR, ACK, WARM };
 static Window *s_window;
 static TextLayer *s_title, *s_text, *s_footer;
 static StatusBarLayer *s_status;
 static Layer *s_controls;
 static ScrollLayer *s_scroll;
 static DictationSession *s_dictation;
-static AppTimer *s_timer, *s_start_timer, *s_idle_timer;
+static AppTimer *s_timer, *s_start_timer, *s_idle_timer, *s_working_timer;
 static uint32_t s_idle_seconds = 30;
 static char s_pending[MAX_TRANSCRIPT + 1];
 static char s_reply[MAX_REPLY + 1];
+static size_t s_reply_len;
 static char s_assistant[96] = "QuickAssist";
-static uint32_t s_request, s_config_revision;
+static uint32_t s_request, s_config_revision, s_session;
 static uint16_t s_next_chunk;
-static bool s_ready, s_busy, s_listening, s_auto_started, s_received_config, s_complete;
+static bool s_ready, s_busy, s_listening, s_auto_started, s_received_config, s_had_config, s_complete;
+static bool s_has_pending, s_disconnected, s_uncertain, s_initial_launch = true;
+static bool s_can_up, s_can_down;
 
 static void user_activity(ClickRecognizerRef recognizer, void *context);
 
@@ -33,24 +38,26 @@ static void draw_controls(Layer *layer, GContext *ctx) {
   // Only show button-side scroll cues when there is more to read.
   GPoint offset = scroll_layer_get_content_offset(s_scroll);
   GSize size = scroll_layer_get_content_size(s_scroll);
-  if (offset.y < 0) {
+  s_can_up = offset.y < 0;
+  s_can_down = size.h + offset.y > VIEW_HEIGHT;
+  if (s_can_up) {
     graphics_draw_line(ctx, GPoint(190, 11), GPoint(193, 8));
     graphics_draw_line(ctx, GPoint(193, 8), GPoint(196, 11));
   }
-  if (size.h + offset.y > VIEW_HEIGHT) {
+  if (s_can_down) {
     graphics_draw_line(ctx, GPoint(190, VIEW_HEIGHT - 11), GPoint(193, VIEW_HEIGHT - 8));
     graphics_draw_line(ctx, GPoint(193, VIEW_HEIGHT - 8), GPoint(196, VIEW_HEIGHT - 11));
   }
   // A single voice anchor groups the assistant and action below the reply.
   // Static shapes avoid a repeating animation timer on the watch.
-  if (s_busy || !s_received_config) {
-    for (int x = 23; x <= 43; x += 10) graphics_fill_circle(ctx, GPoint(x, voice_y), 2);
-    return;
-  }
-  if (!s_ready) {
+  if (s_disconnected || (s_received_config && !s_ready)) {
     graphics_draw_round_rect(ctx, GRect(24, voice_y - 14, 18, 28), 3);
     graphics_draw_line(ctx, GPoint(29, voice_y - 10), GPoint(37, voice_y - 10));
     graphics_fill_circle(ctx, GPoint(33, voice_y + 10), 1);
+    return;
+  }
+  if (s_busy || !s_received_config) {
+    for (int x = 23; x <= 43; x += 10) graphics_fill_circle(ctx, GPoint(x, voice_y), 2);
     return;
   }
   const int heights[] = {6, 16, 26, 12, 20, 8};
@@ -60,22 +67,41 @@ static void draw_controls(Layer *layer, GContext *ctx) {
 }
 static void redraw(void) {
   layer_mark_dirty(s_controls);
-  layer_mark_dirty(status_bar_layer_get_layer(s_status));
 }
-static void scrolled(ScrollLayer *scroll, void *context) { user_activity(NULL, NULL); redraw(); }
-static void show(const char *text) {
-  if (text != s_reply) snprintf(s_reply, sizeof(s_reply), "%s", text);
-  text_layer_set_text(s_text, s_reply);
-  layer_set_frame(text_layer_get_layer(s_text), GRect(TEXT_INSET, 0, TEXT_WIDTH, 30000));
-  GSize size = text_layer_get_content_size(s_text);
+static void scrolled(ScrollLayer *scroll, void *context) {
+  user_activity(NULL, NULL);
+  GPoint offset = scroll_layer_get_content_offset(scroll);
+  GSize size = scroll_layer_get_content_size(scroll);
+  bool can_up = offset.y < 0, can_down = size.h + offset.y > VIEW_HEIGHT;
+  if (can_up != s_can_up || can_down != s_can_down) {
+    s_can_up = can_up;
+    s_can_down = can_down;
+    redraw();
+  }
+}
+static void show_buffer(const char *buf) {
+  // Measure directly to avoid double frame mutation and PebbleOS's clipped TextLayer cache.
+  GSize size = graphics_text_layout_get_content_size(
+      buf, fonts_get_system_font(FONT_KEY_GOTHIC_24),
+      GRect(0, 0, TEXT_WIDTH, 30000), GTextOverflowModeWordWrap, GTextAlignmentLeft);
   // Short responses breathe in the center; long responses start at the top.
   int top = size.h < VIEW_HEIGHT ? (VIEW_HEIGHT - size.h) / 2 : 0;
   int height = size.h + 8;
   layer_set_frame(text_layer_get_layer(s_text), GRect(TEXT_INSET, top, TEXT_WIDTH, height));
+  text_layer_set_text(s_text, buf);
   int content_height = top + height > VIEW_HEIGHT ? top + height : VIEW_HEIGHT;
   scroll_layer_set_content_size(s_scroll, GSize(SCREEN_WIDTH, content_height));
   scroll_layer_set_content_offset(s_scroll, GPointZero, false);
+  s_can_up = false;
+  s_can_down = content_height > VIEW_HEIGHT;
   redraw();
+}
+static void show(const char *text) {
+  if (text != s_reply) snprintf(s_reply, sizeof(s_reply), "%s", text);
+  show_buffer(s_reply);
+}
+static void show_pending(void) {
+  show_buffer(s_pending);
 }
 static void footer(const char *text) {
   text_layer_set_text(s_footer, text);
@@ -83,6 +109,40 @@ static void footer(const char *text) {
 }
 static void cancel_idle_timer(void) {
   if (s_idle_timer) { app_timer_cancel(s_idle_timer); s_idle_timer = NULL; }
+}
+static void cancel_working_timer(void) {
+  if (s_working_timer) { app_timer_cancel(s_working_timer); s_working_timer = NULL; }
+}
+static uint32_t advance_request_id(void) {
+  s_request = s_request >= MAX_INT32 - 1 ? 1 : (s_request + 1);
+  return s_request;
+}
+static bool tuple_uint(const Tuple *t, uint32_t *out) {
+  if (!t || (t->type != TUPLE_UINT && t->type != TUPLE_INT)) return false;
+  if (t->type == TUPLE_INT) {
+    if (t->length == 1) { if (t->value->int8 < 0) return false; *out = (uint32_t)t->value->int8; return true; }
+    if (t->length == 2) { if (t->value->int16 < 0) return false; *out = (uint32_t)t->value->int16; return true; }
+    if (t->length == 4) { if (t->value->int32 < 0) return false; *out = (uint32_t)t->value->int32; return true; }
+    return false;
+  }
+  if (t->length == 1) { *out = t->value->uint8; return true; }
+  if (t->length == 2) { *out = t->value->uint16; return true; }
+  if (t->length == 4) { *out = t->value->uint32; return true; }
+  return false;
+}
+static bool tuple_cstr(const Tuple *t, const char **out, size_t *len) {
+  if (!t || t->type != TUPLE_CSTRING || t->length == 0) return false;
+  const char *s = t->value->cstring;
+  if (s == NULL || s[t->length - 1] != '\0') return false;
+  size_t n = 0;
+  while (n < (size_t)t->length - 1 && s[n] != '\0') n++;
+  *out = s;
+  if (len) *len = n;
+  return true;
+}
+static void working_slow(void *context) {
+  s_working_timer = NULL;
+  if (s_busy) footer("Still working…");
 }
 // One short tap for a reply, two for a failed request, so the result is clear without looking.
 static void buzz(bool ok) {
@@ -95,8 +155,10 @@ static void idle_timeout(void *context) {
   window_stack_pop_all(true);
 }
 static void restart_idle_timer(void) {
+  uint32_t ms = s_idle_seconds * 1000;
+  if (s_idle_timer && app_timer_reschedule(s_idle_timer, ms)) return;
   cancel_idle_timer();
-  s_idle_timer = app_timer_register(s_idle_seconds * 1000, idle_timeout, NULL);
+  s_idle_timer = app_timer_register(ms, idle_timeout, NULL);
 }
 static void user_activity(ClickRecognizerRef recognizer, void *context) {
   if (s_idle_timer) restart_idle_timer();
@@ -104,26 +166,79 @@ static void user_activity(ClickRecognizerRef recognizer, void *context) {
 static void cancel_timer(void) { if (s_timer) { app_timer_cancel(s_timer); s_timer = NULL; } }
 static void timeout(void *context) {
   s_timer = NULL;
-  bool was_processing = s_busy, had_command = s_busy || s_pending[0];
-  s_pending[0] = '\0';
-  if (s_listening && s_dictation) dictation_session_stop(s_dictation);
-  s_listening = false; s_busy = false;
-  s_request++; // Late results must not overwrite this error.
+  cancel_working_timer();
+  bool was_processing = s_busy, had_command = s_busy || s_has_pending;
+  if (was_processing) s_uncertain = true;
+  s_has_pending = false; s_pending[0] = '\0';
+  if (s_listening && s_dictation) { s_listening = false; dictation_session_stop(s_dictation); }
+  s_listening = false; s_busy = false; s_initial_launch = false;
+  advance_request_id(); // Late results must not overwrite this error.
   show(was_processing ? "Request timed out. It may have run. Check Home Assistant before trying again." : "Phone companion unavailable. Check Bluetooth and press the middle button to retry.");
   footer(s_received_config ? "Speak" : "Reconnect");
   if (had_command) buzz(false);
 }
 static void deadline(uint32_t ms) { cancel_timer(); s_timer = app_timer_register(ms, timeout, NULL); }
-static void send_hello(void) {
+static void send_signal(uint8_t msg_type) {
   DictionaryIterator *it;
-  if (app_message_outbox_begin(&it) == APP_MSG_OK) { dict_write_uint8(it, MESSAGE_KEY_Type, HELLO); app_message_outbox_send(); }
+  if (app_message_outbox_begin(&it) != APP_MSG_OK) return;
+  if (dict_write_uint8(it, MESSAGE_KEY_Type, msg_type) != DICT_OK) return;
+  if (msg_type == HELLO && s_session && dict_write_uint32(it, MESSAGE_KEY_SessionId, s_session) != DICT_OK) return;
+  app_message_outbox_send();
 }
+static void send_hello(void) { send_signal(HELLO); }
 static void dictate(void);
 static void dictation_result(DictationSession *session, DictationSessionStatus status, char *text, void *context);
 static void start_automatic(void *context) { s_start_timer = NULL; dictate(); }
+static void bt_handler(bool connected) {
+  if (!s_session) return;
+  if (!connected) {
+    if (s_start_timer) { app_timer_cancel(s_start_timer); s_start_timer = NULL; }
+    s_ready = false; s_received_config = false; s_disconnected = true; s_initial_launch = false;
+    if (s_listening) {
+      cancel_timer();
+      s_listening = false;
+      if (s_dictation) dictation_session_stop(s_dictation);
+      advance_request_id();
+      show("Phone disconnected. Check Bluetooth and press the middle button to retry.");
+      footer("Reconnect");
+    } else if (s_has_pending) {
+      cancel_timer();
+      s_has_pending = false; s_pending[0] = '\0';
+      advance_request_id();
+      show("Phone disconnected. Check Bluetooth and press the middle button to retry.");
+      footer("Reconnect");
+      buzz(false);
+    } else if (s_busy) {
+      cancel_timer(); cancel_working_timer();
+      s_busy = false; advance_request_id(); s_uncertain = true;
+      show("Phone disconnected. The command may have run; check Home Assistant.");
+      footer("Reconnect");
+      buzz(false);
+    } else if (s_complete || s_uncertain) {
+      // Preserve a completed reply (and its idle timer) or uncertain-command warning across disconnect.
+      footer("Reconnect");
+    } else {
+      cancel_timer();
+      show("Phone disconnected. Check Bluetooth and press the middle button to retry.");
+      footer("Reconnect");
+    }
+    return;
+  }
+  bool was_disconnected = s_disconnected;
+  s_disconnected = false;
+  if (was_disconnected && !s_received_config) {
+    send_hello();
+    if (!s_complete && !s_uncertain) {
+      deadline(15000);
+      footer("Connecting…");
+    }
+  }
+}
 static void dictate(void) {
-  if (s_busy || s_listening || s_pending[0]) return;
+  if (s_busy || s_listening || s_has_pending || !s_session) return;
   cancel_idle_timer();
+  s_complete = false; s_uncertain = false;
+  if (s_disconnected) { show("Phone disconnected. Check Bluetooth and press the middle button to retry."); footer("Reconnect"); return; }
   if (s_received_config && !s_ready) { show("Open QuickAssist settings on your phone to connect your voice assistant."); return; }
   if (!s_dictation) s_dictation = dictation_session_create(0, dictation_result, NULL);
   if (!s_dictation) { show("Dictation unavailable. Check the phone connection and speech service."); return; }
@@ -136,19 +251,33 @@ static void dictate(void) {
 // Retain recognition until CONFIG arrives and any startup outbox message clears.
 // Once a command is submitted it is never automatically replayed.
 static void send_pending(void) {
-  if (!s_pending[0] || !s_ready || s_busy) return;
+  if (!s_has_pending || !s_pending[0] || !s_ready || s_busy) return;
   DictionaryIterator *it;
   if (app_message_outbox_begin(&it) != APP_MSG_OK) return;
-  s_request++; s_next_chunk = 0; s_complete = false;
-  dict_write_uint8(it, MESSAGE_KEY_Type, COMMAND);
-  dict_write_uint32(it, MESSAGE_KEY_RequestId, s_request);
-  dict_write_cstring(it, MESSAGE_KEY_Text, s_pending);
-  show(s_pending); s_pending[0] = '\0'; s_busy = true; footer("Thinking…");
-  if (app_message_outbox_send() != APP_MSG_OK) { cancel_timer(); s_busy = false; show("Could not send. Check your phone connection."); footer("Speak"); buzz(false); return; }
+  uint32_t next_req = s_request >= MAX_INT32 - 1 ? 1 : (s_request + 1);
+  if (dict_write_uint8(it, MESSAGE_KEY_Type, COMMAND) != DICT_OK ||
+      dict_write_uint32(it, MESSAGE_KEY_RequestId, next_req) != DICT_OK ||
+      dict_write_uint32(it, MESSAGE_KEY_SessionId, s_session) != DICT_OK ||
+      dict_write_uint32(it, MESSAGE_KEY_ConfigRevision, s_config_revision) != DICT_OK ||
+      dict_write_cstring(it, MESSAGE_KEY_Text, s_pending) != DICT_OK) {
+    cancel_timer(); s_has_pending = false; s_pending[0] = '\0'; advance_request_id();
+    show("Could not send. Command exceeded message size."); footer("Speak"); buzz(false); return;
+  }
+  s_request = next_req; s_next_chunk = 0; s_reply_len = 0; s_complete = false; s_uncertain = false;
+  s_has_pending = false; s_busy = true;
+  // Display from s_pending so incoming chunks can assemble into s_reply without mutating visible text.
+  show_pending(); footer("Thinking…");
+  if (app_message_outbox_send() != APP_MSG_OK) {
+    cancel_timer(); cancel_working_timer(); s_busy = false; advance_request_id();
+    show("Could not send. Check your phone connection."); footer("Speak"); buzz(false); return;
+  }
   deadline(80000);
+  cancel_working_timer();
+  s_working_timer = app_timer_register(12000, working_slow, NULL);
 }
 static void dictation_result(DictationSession *session, DictationSessionStatus status, char *text, void *context) {
-  s_listening = false;
+  if (!s_listening) return;
+  s_listening = false; s_initial_launch = false;
   if (status != DictationSessionStatusSuccess) {
     show(status == DictationSessionStatusFailureTranscriptionRejected || status == DictationSessionStatusFailureSystemAborted ? "Cancelled. Press the middle button to speak." : status == DictationSessionStatusFailureNoSpeechDetected ? "No speech detected. Press the middle button to try again." : "Speech recognition failed. Check your phone connection and speech service.");
     footer("Speak"); return;
@@ -156,14 +285,20 @@ static void dictation_result(DictationSession *session, DictationSessionStatus s
   if (!text || !text[0]) { show("No speech detected. Please try again."); return; }
   if (strlen(text) > MAX_TRANSCRIPT) { show("Command too long. Please try a shorter command."); return; }
   snprintf(s_pending, sizeof(s_pending), "%s", text);
-  show(s_pending); footer(s_ready ? "Sending…" : "Connecting…");
-  // Bound the wait even if the outbox remains unavailable after readiness.
-  deadline(15000);
+  s_has_pending = true;
   send_pending();
+  // Only render the waiting state and 15s deadline if submission was deferred.
+  if (s_has_pending) {
+    show_pending(); footer(s_ready ? "Sending…" : "Connecting…");
+    deadline(15000);
+  }
 }
 static void select_click(ClickRecognizerRef recognizer, void *context) {
-  if (s_busy || s_listening || s_pending[0]) return;
+  if (s_busy || s_listening || s_has_pending || !s_session) return;
+  if (!connection_service_peek_pebble_app_connection()) { bt_handler(false); return; }
+  s_disconnected = false; s_initial_launch = false;
   if (!s_received_config) { send_hello(); deadline(15000); }
+  else if (s_ready) send_signal(WARM);
   dictate();
 }
 static void clicks(void *context) {
@@ -172,80 +307,141 @@ static void clicks(void *context) {
   window_raw_click_subscribe(BUTTON_ID_DOWN, user_activity, user_activity, NULL);
   window_raw_click_subscribe(BUTTON_ID_SELECT, user_activity, user_activity, NULL);
 }
-static void acknowledge(uint32_t id, uint16_t index) {
-  DictionaryIterator *it;
-  if (app_message_outbox_begin(&it) != APP_MSG_OK) return;
-  dict_write_uint8(it, MESSAGE_KEY_Type, ACK);
-  dict_write_uint32(it, MESSAGE_KEY_RequestId, id);
-  dict_write_uint16(it, MESSAGE_KEY_ChunkIndex, index);
-  app_message_outbox_send();
-}
 static void inbox(DictionaryIterator *it, void *context) {
-  Tuple *type = dict_find(it, MESSAGE_KEY_Type);
-  if (!type) return;
-  Tuple *text = dict_find(it, MESSAGE_KEY_Text);
-  if (type->value->uint8 == CONFIG) {
-    Tuple *ready = dict_find(it, MESSAGE_KEY_Ready), *name = dict_find(it, MESSAGE_KEY_Assistant);
-    Tuple *revision = dict_find(it, MESSAGE_KEY_RequestId);
-    uint32_t rev = revision ? revision->value->uint32 : 0;
-    bool now_ready = ready && ready->value->uint8;
+  if (!s_session) return;
+  uint32_t msg_type = 0;
+  if (!tuple_uint(dict_find(it, MESSAGE_KEY_Type), &msg_type)) return;
+  const char *msg_text = NULL;
+  size_t msg_text_len = 0;
+  bool has_text = tuple_cstr(dict_find(it, MESSAGE_KEY_Text), &msg_text, &msg_text_len);
+  if (msg_type == CONFIG) {
+    uint32_t ready_val = 0, rev = 0, idle_val = 30;
+    bool now_ready = tuple_uint(dict_find(it, MESSAGE_KEY_Ready), &ready_val) && ready_val != 0;
+    bool has_rev = tuple_uint(dict_find(it, MESSAGE_KEY_RequestId), &rev);
+    // Reject stale CONFIG revisions (older than the highest revision already accepted in this launch).
+    if (s_had_config && (!has_rev || rev < s_config_revision)) return;
     if (s_received_config && now_ready && s_ready && rev == s_config_revision) return;
-    cancel_idle_timer();
-    Tuple *idle = dict_find(it, MESSAGE_KEY_IdleTimeout);
-    uint32_t seconds = idle ? idle->value->uint32 : 30;
+    uint32_t seconds = tuple_uint(dict_find(it, MESSAGE_KEY_IdleTimeout), &idle_val) ? idle_val : 30;
     s_idle_seconds = seconds >= 5 && seconds <= 300 && seconds % 5 == 0 ? seconds : 30;
-    bool first_ready = !s_received_config && now_ready;
+    bool first_ready = !s_had_config && now_ready;
+    bool same_rev_reconnect = s_had_config && !s_received_config && now_ready && rev == s_config_revision;
+    bool was_busy = s_busy;
+    bool was_uncertain = s_uncertain;
+    uint32_t active_req = s_request;
     s_config_revision = rev;
     s_received_config = true;
-    if (!first_ready) {
-      s_pending[0] = '\0';
-      if (s_listening && s_dictation) dictation_session_stop(s_dictation);
-      s_listening = false; s_busy = false; s_request++;
+    s_had_config = true;
+    s_disconnected = false;
+    s_ready = now_ready;
+    const char *assistant = NULL;
+    size_t assistant_len = 0;
+    if (tuple_cstr(dict_find(it, MESSAGE_KEY_Assistant), &assistant, &assistant_len) && assistant_len > 0) {
+      snprintf(s_assistant, sizeof(s_assistant), "%s", assistant);
+    } else {
+      snprintf(s_assistant, sizeof(s_assistant), "%s", "QuickAssist");
     }
-    cancel_timer();
-    s_ready = ready && ready->value->uint8;
-    snprintf(s_assistant, sizeof(s_assistant), "%s", name && name->length > 1 ? name->value->cstring : "QuickAssist");
     text_layer_set_text(s_title, s_assistant);
-    footer("Speak");
-    if (!s_ready) { show(text ? text->value->cstring : "Configure QuickAssist on your phone."); footer("Set up on phone"); }
-    else if (s_pending[0]) { deadline(15000); send_pending(); }
+    cancel_timer();
+    if (same_rev_reconnect && (s_complete || was_uncertain)) {
+      footer(s_complete ? "Ask again" : "Speak");
+      return;
+    }
+    if (!first_ready && !same_rev_reconnect) {
+      cancel_idle_timer();
+      cancel_working_timer();
+      s_has_pending = false; s_pending[0] = '\0';
+      s_complete = false;
+      if (s_listening && s_dictation) { s_listening = false; dictation_session_stop(s_dictation); }
+      s_listening = false; s_busy = false; advance_request_id();
+      if (was_busy) {
+        uint32_t cfg_session = 0, rejected_req = 0;
+        bool definitive_reject = !s_ready && has_text && strstr(msg_text, "Assistant removed") &&
+            tuple_uint(dict_find(it, MESSAGE_KEY_SessionId), &cfg_session) && cfg_session == s_session &&
+            tuple_uint(dict_find(it, MESSAGE_KEY_ConfigRevision), &rejected_req) && rejected_req == active_req;
+        if (definitive_reject) {
+          show(msg_text);
+          footer("Set up on phone");
+          buzz(false);
+          return;
+        }
+        s_uncertain = true;
+        show("Settings changed while a command was running. It may have run; check Home Assistant.");
+        footer(s_ready ? "Speak" : "Set up on phone");
+        buzz(false);
+        return;
+      }
+      if (was_uncertain) {
+        s_uncertain = true;
+        footer(s_ready ? "Speak" : "Set up on phone");
+        return;
+      }
+    } else {
+      cancel_idle_timer();
+    }
+    if (!s_ready) { show(has_text ? msg_text : "Configure QuickAssist on your phone."); footer("Set up on phone"); }
+    else if (s_has_pending) { deadline(15000); send_pending(); }
     else if (s_listening) footer("Listening…");
-    else if (!s_auto_started && !s_start_timer) s_start_timer = app_timer_register(100, start_automatic, NULL);
-    else show("Press the middle button to speak.");
+    else if (s_initial_launch && !s_auto_started && !s_start_timer) { footer("Speak"); s_start_timer = app_timer_register(10, start_automatic, NULL); }
+    else { show("Press the middle button to speak."); footer("Speak"); }
     return;
   }
-  Tuple *id = dict_find(it, MESSAGE_KEY_RequestId);
-  if (!id || id->value->uint32 != s_request) return;
-  if (type->value->uint8 == ERROR && s_busy) {
-    cancel_timer(); s_busy = false; s_request++;
-    show(text ? text->value->cstring : "Home Assistant request failed."); footer("Speak"); buzz(false);
-  } else if (type->value->uint8 == CHUNK) {
-    Tuple *index = dict_find(it, MESSAGE_KEY_ChunkIndex), *last = dict_find(it, MESSAGE_KEY_ChunkLast);
-    if (!index || !last || !text) return;
-    uint16_t n = index->value->uint16;
-    if (n < s_next_chunk) { acknowledge(s_request, n); return; }
+  uint32_t req_id = 0, resp_session = 0;
+  if (!tuple_uint(dict_find(it, MESSAGE_KEY_RequestId), &req_id) || req_id != s_request) return;
+  if (s_session && (!tuple_uint(dict_find(it, MESSAGE_KEY_SessionId), &resp_session) || resp_session != s_session)) return;
+  if (msg_type == ERROR && s_busy) {
+    cancel_working_timer(); cancel_timer(); s_busy = false; advance_request_id();
+    if (has_text && strstr(msg_text, "may have run")) s_uncertain = true;
+    show(has_text ? msg_text : "Home Assistant request failed."); footer("Speak"); buzz(false);
+  } else if (msg_type == CHUNK) {
+    uint32_t idx = 0, last = 0;
+    if (!has_text || !tuple_uint(dict_find(it, MESSAGE_KEY_ChunkIndex), &idx) ||
+        !tuple_uint(dict_find(it, MESSAGE_KEY_ChunkLast), &last) || idx > 0xFFFFu) return;
+    uint16_t n = (uint16_t)idx;
+    if (n < s_next_chunk) return;
     if (!s_busy || s_complete || n != s_next_chunk) return;
-    if (n == 0) s_reply[0] = '\0';
-    size_t used = strlen(s_reply), added = strlen(text->value->cstring);
-    if (used + added > MAX_REPLY) { cancel_timer(); s_busy = false; s_request++; show("Reply exceeded the display limit."); footer("Speak"); buzz(false); return; }
-    memcpy(s_reply + used, text->value->cstring, added + 1);
+    if (n == 0) { s_reply[0] = '\0'; s_reply_len = 0; }
+    if (s_reply_len + msg_text_len > MAX_REPLY) { cancel_working_timer(); cancel_timer(); s_busy = false; advance_request_id(); show("Reply exceeded the display limit."); footer("Speak"); buzz(false); return; }
+    memcpy(s_reply + s_reply_len, msg_text, msg_text_len);
+    s_reply_len += msg_text_len;
+    s_reply[s_reply_len] = '\0';
     s_next_chunk++;
-    acknowledge(s_request, n);
-    if (last->value->uint8) {
+    if (last != 0) {
+      cancel_working_timer();
       s_complete = true; s_busy = false; cancel_timer(); show(s_reply); footer("Ask again"); restart_idle_timer();
       buzz(true);
     }
   }
 }
-static void outbox_sent(DictionaryIterator *it, void *context) { send_pending(); }
+static void outbox_sent(DictionaryIterator *it, void *context) { if (s_session) send_pending(); }
 static void outbox_failed(DictionaryIterator *it, AppMessageResult reason, void *context) {
-  Tuple *type = dict_find(it, MESSAGE_KEY_Type);
-  if (type && type->value->uint8 == COMMAND && s_busy) {
-    cancel_timer(); s_busy = false; s_request++;
+  if (!s_session) return;
+  uint32_t msg_type = 0;
+  if (tuple_uint(dict_find(it, MESSAGE_KEY_Type), &msg_type) && msg_type == COMMAND && s_busy) {
+    cancel_working_timer(); cancel_timer(); s_busy = false; advance_request_id(); s_uncertain = true;
     show("Phone delivery failed. The command may have run; check Home Assistant."); footer("Speak"); buzz(false);
   } else send_pending();
 }
 static void init(void) {
+  // Open AppMessage as early as possible so startup CONFIG arrives before UI setup finishes.
+  app_message_register_inbox_received(inbox); app_message_register_outbox_failed(outbox_failed);
+  app_message_register_outbox_sent(outbox_sent);
+  AppMessageResult msg_res = app_message_open(2048, 1280);
+  uint32_t saved_session = persist_exists(PERSIST_KEY_SESSION) ? (uint32_t)persist_read_int(PERSIST_KEY_SESSION) : 0;
+  time_t sec; uint16_t ms;
+  time_ms(&sec, &ms);
+  uint32_t now_s = ((uint32_t)sec & 0x3FFFFFFFu);
+  if (saved_session >= MAX_INT32 - 1) saved_session = 0;
+  uint32_t next_session = saved_session >= now_s ? (saved_session + 1) : (now_s ? now_s : 1);
+  status_t persist_res = persist_write_int(PERSIST_KEY_SESSION, (int32_t)next_session);
+  if (persist_res == (status_t)sizeof(int32_t)) {
+    s_session = next_session;
+    // 20-bit seed shifted by 10 stays strictly within positive signed int32 (<= 0x7FFFFFFF).
+    s_request = (s_session & 0x000FFFFFu) << 10;
+    if (!s_request) s_request = 1024;
+  } else {
+    s_session = 0;
+  }
+
   // Match the system dictation window's palette and clock bar exactly.
   s_window = window_create(); window_set_background_color(s_window, GColorLightGray);
   Layer *root = window_get_root_layer(s_window);
@@ -273,17 +469,30 @@ static void init(void) {
   layer_add_child(root, s_controls);
   scroll_layer_set_click_config_onto_window(s_scroll, s_window);
   scroll_layer_set_callbacks(s_scroll, (ScrollLayerCallbacks){.click_config_provider = clicks, .content_offset_changed_handler = scrolled});
-  window_stack_push(s_window, true);
+  window_stack_push(s_window, false);
+  connection_service_subscribe((ConnectionHandlers){.pebble_app_connection_handler = bt_handler});
+  if (msg_res != APP_MSG_OK) {
+    s_initial_launch = false; s_session = 0;
+    show("Messaging unavailable. Reopen QuickAssist to try again."); footer("Reconnect");
+    return;
+  }
+  if (!s_session) {
+    s_initial_launch = false;
+    show("Watch storage unavailable. Reopen QuickAssist to try again."); footer("Reconnect");
+    return;
+  }
+  if (!connection_service_peek_pebble_app_connection()) {
+    bt_handler(false);
+    return;
+  }
   show("Connecting to phone…"); footer("Connecting…");
-  app_message_register_inbox_received(inbox); app_message_register_outbox_failed(outbox_failed);
-  app_message_register_outbox_sent(outbox_sent);
-  app_message_open(2048, 2048);
   s_dictation = dictation_session_create(0, dictation_result, NULL);
   send_hello(); deadline(15000);
-  s_start_timer = app_timer_register(100, start_automatic, NULL);
+  s_start_timer = app_timer_register(10, start_automatic, NULL);
 }
 static void deinit(void) {
-  cancel_idle_timer(); cancel_timer(); if (s_start_timer) app_timer_cancel(s_start_timer);
+  connection_service_unsubscribe();
+  cancel_working_timer(); cancel_idle_timer(); cancel_timer(); if (s_start_timer) app_timer_cancel(s_start_timer);
   if (s_dictation) dictation_session_destroy(s_dictation);
   text_layer_destroy(s_text); scroll_layer_destroy(s_scroll); text_layer_destroy(s_title); text_layer_destroy(s_footer);
   layer_destroy(s_controls); status_bar_layer_destroy(s_status); window_destroy(s_window);

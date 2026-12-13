@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.5.0
+
+- Sped up command responses by pre-warming and reusing the Home Assistant WebSocket connection during dictation and follow-ups, with automatic idle teardown to save phone battery.
+- Replaced `@rebble/clay` with a lightweight self-contained phone settings page, cutting the JS companion bundle and PBW size by ~60% for faster cold startup.
+- Reduced Bluetooth traffic by 2×–8× with 1,800-byte reply chunks, native AppMessage acknowledgements, serialized message queueing, and O(N) UTF-8 chunking.
+- Improved watch responsiveness and battery life with faster launch-to-dictation, fewer redraws and timer churn while scrolling, a 12-second “Still working…” indicator for slow responses, and cleaner Bluetooth disconnect/reconnect handling.
+- Hardened command safety with durable per-session replay protection, strict settings/URL validation, and preserved uncertain-command warnings across disconnects and settings changes.
+
 ## 1.4.1
 
 - Updated QuickAssist for Pebble's new app permissions: it declares the network access it needs to reach Home Assistant, and the Pebble app asks you to allow it when you install.

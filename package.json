@@ -1,6 +1,6 @@
 {
   "name": "quickassist",
-  "version": "1.4.1",
+  "version": "1.5.0",
   "private": true,
   "author": "tylxr59",
   "license": "MIT",
@@ -11,9 +11,7 @@
     "install:emery": "pebble install --emulator emery --vnc",
     "release:notes": "node tools/extract-release-notes.js"
   },
-  "dependencies": {
-    "@rebble/clay": "1.0.8"
-  },
+  "dependencies": {},
   "pebble": {
     "displayName": "QuickAssist",
     "uuid": "1dd94591-1fca-4521-8422-bc83719dab4a",
@@ -49,7 +47,9 @@
       "Url",
       "Token",
       "Pipeline",
-      "IdleTimeout"
+      "IdleTimeout",
+      "ConfigRevision",
+      "SessionId"
     ],
     "resources": {
       "media": [
