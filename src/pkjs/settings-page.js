@@ -24,6 +24,8 @@ function buildHtml(settings, pipelines, options) {
     token: omitToken ? '' : (settings.token || ''),
     pipeline: settings.pipeline || '',
     idleTimeout: clampIdle(settings.idleTimeout),
+    stream: !!settings.stream,
+    timing: !!settings.timing,
     hadSaved: hadSaved,
     isEmulator: omitToken,
     tokenOmitted: !!(omitToken && settings.token),
@@ -42,6 +44,9 @@ function buildHtml(settings, pipelines, options) {
     'label:first-child{margin-top:0}',
     'input[type=url],input[type=password],select{width:100%;padding:10px 12px;font-size:16px;border:1px solid #d4d4d8;border-radius:8px;background:#fff;color:#18181b}',
     'input[type=range]{width:100%;margin:8px 0}',
+    '.check{display:flex;gap:10px;align-items:center;margin:0}',
+    '.check+.hint{margin-bottom:16px}',
+    'input[type=checkbox]{width:20px;height:20px;flex:none;margin:0;accent-color:#ea580c}',
     '.row{display:flex;justify-content:space-between;align-items:center}',
     '.hint{margin:8px 0 0;font-size:13px;color:#52525b}',
     '.warn{margin:0 0 12px;padding:10px 12px;border-radius:8px;background:#fef3c7;color:#92400e;font-size:13px;border:1px solid #f59e0b}',
@@ -65,6 +70,9 @@ function buildHtml(settings, pipelines, options) {
     'var select=document.getElementById("pipeline");' +
     'var idleEl=document.getElementById("idle");' +
     'var idleVal=document.getElementById("idle-val");' +
+    'var streamEl=document.getElementById("stream");' +
+    'var timingEl=document.getElementById("timing");' +
+    'streamEl.checked=INIT.stream;timingEl.checked=INIT.timing;' +
     'var statusEl=document.getElementById("connection-status");' +
     'var emuWarn=document.getElementById("emu-warn");' +
     'var saveBtn=document.getElementById("save");' +
@@ -125,7 +133,7 @@ function buildHtml(settings, pipelines, options) {
       'ev.preventDefault();' +
       'if(!canSave()){statusEl.textContent="Connect and select an assistant before saving.";return;}' +
       'var c=creds();' +
-      'var payload={Url:c.url,Token:c.token,Pipeline:c.url&&c.token?select.value:"",IdleTimeout:Number(idleEl.value)||30};' +
+      'var payload={Url:c.url,Token:c.token,Pipeline:c.url&&c.token?select.value:"",IdleTimeout:Number(idleEl.value)||30,Stream:streamEl.checked?1:0,Timing:timingEl.checked?1:0};' +
       'window.location.href=returnTarget()+encodeURIComponent(JSON.stringify(payload));' +
     '});' +
     'window.addEventListener("pagehide",cancelPending);' +
@@ -149,6 +157,12 @@ function buildHtml(settings, pipelines, options) {
     '<div class="row"><label for="idle">Close after inactivity</label><span id="idle-val">30 s</span></div>' +
     '<input id="idle" name="IdleTimeout" type="range" min="5" max="300" step="5" value="30">' +
     '<p class="hint">After a successful reply, QuickAssist closes when this time passes without a button press. Scrolling restarts the timer.</p>' +
+    '</div>' +
+    '<div class="card">' +
+    '<label class="check" for="stream"><input id="stream" name="Stream" type="checkbox">Transcribe with Home Assistant</label>' +
+    '<p class="hint">Experimental. Sends your voice to Home Assistant as you speak instead of transcribing it on your phone. Your assistant needs speech-to-text, and the Pebble app must allow QuickAssist to use the watch microphone.</p>' +
+    '<label class="check" for="timing"><input id="timing" name="Timing" type="checkbox">Show timing under replies</label>' +
+    '<p class="hint">Shows how long each reply took, so you can compare the two ways of transcribing.</p>' +
     '</div>' +
     '<p class="hint">Your phone must be able to reach Home Assistant. Settings are applied only when you save.</p>' +
     '<button id="save" type="submit" disabled>Save</button>' +

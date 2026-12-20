@@ -35,7 +35,7 @@ function harness(options = {}) {
   const keys = {
     Type: 10000, RequestId: 10001, Text: 10002, Ready: 10003, Assistant: 10004,
     ChunkIndex: 10005, ChunkLast: 10006, Url: 10007, Token: 10008, Pipeline: 10009,
-    IdleTimeout: 10010, ConfigRevision: 10011, SessionId: 10012
+    IdleTimeout: 10010, ConfigRevision: 10011, SessionId: 10012, Stream: 10013, Timing: 10014
   };
   const timers = options.useFakeTimers ? fakeTimers() : null;
   class Client {
@@ -713,4 +713,88 @@ test('invalid inactivity settings fall back to 30 seconds for named and numeric 
   h.handlers.showConfiguration();
   h.handlers.webviewclosed({response: JSON.stringify({10007: 'http://ha.test', 10008: 'secret', 10009: 'p1', 10010: 90})});
   assert.equal(h.sent.at(-1).IdleTimeout, 90);
+});
+
+function streamHarness() {
+  const h = harness({useFakeTimers: true});
+  h.handlers.showConfiguration();
+  h.handlers.webviewclosed({response: JSON.stringify({Url: 'http://ha.test', Token: 'secret', Pipeline: 'p1', Stream: 1, Timing: 1})});
+  h.ops[0].cb(null, [{id: 'p1', name: 'Local'}]);
+  h.hello(99);
+  const message = (Type, RequestId, SessionId = 99) => h.handlers.appmessage({payload: {Type, RequestId, SessionId, ConfigRevision: h.latestRev()}});
+  return Object.assign(h, {
+    listen: (id, session) => message(7, id, session), finish: id => message(8, id), cancelListen: id => message(9, id),
+    mic(...chunks) { h.handlers.audiostreamstart({sampleRate: 16000, format: 'pcm16le'}); chunks.forEach(c => h.handlers.audiostream({data: new Uint8Array(c).buffer})); },
+    micStop() { h.handlers.audiostreamstop({}); },
+    collect(op) { const got = []; op.command.audio.attach(c => got.push(c && [...new Uint8Array(c)])); return got; }
+  });
+}
+test('Home Assistant transcription settings reach the watch, persist, and keep their value when absent', () => {
+  const h = streamHarness();
+  const cfg = h.sent.filter(m => m.Type === 1).at(-1);
+  assert.equal(cfg.Stream, 1); assert.equal(cfg.Timing, 1);
+  h.save('p1'); h.ops.at(-1).cb(null, [{id: 'p1', name: 'Local'}]);
+  assert.equal(h.sent.at(-1).Stream, 1);
+  h.handlers.webviewclosed({response: JSON.stringify({Url: 'http://ha.test', Token: 'secret', Pipeline: 'p1', Stream: 0, Timing: 0})});
+  h.ops.at(-1).cb(null, [{id: 'p1', name: 'Local'}]);
+  assert.equal(h.sent.at(-1).Stream, 0); assert.equal(h.sent.at(-1).Timing, 0);
+  assert.equal(JSON.parse(h.store['quickassist-settings']).stream, undefined);
+});
+test('a spoken command uses audio captured before LISTEN, reports the transcript, and replies', () => {
+  const h = streamHarness();
+  h.mic([1, 2]); h.hello(99); h.listen(200);
+  const op = h.ops.at(-1), got = h.collect(op);
+  h.handlers.audiostream({data: new Uint8Array([3]).buffer});
+  assert.deepEqual(got, [[1, 2], [3]]);
+  op.command.onHeard(''); op.command.onHeard('lights on'); op.command.onHeard('lights on');
+  assert.deepEqual(h.sent.filter(m => m.Type === 10).map(m => [m.RequestId, m.SessionId, m.Text]), [[200, 99, ''], [200, 99, 'lights on']]);
+  h.micStop(); h.timers.advance(5000);
+  assert.ok(!h.sent.some(m => m.Type === 4), 'stopping after speech ended is not an interruption');
+  op.cb(null, {text: 'Done', conversationId: 'c9'});
+  assert.equal(h.sent.at(-1).Text, 'Done');
+  // Follow-ups continue the conversation, and the same request or recording is never used twice.
+  const count = h.ops.length; h.listen(200); assert.equal(h.ops.length, count);
+  h.listen(201); assert.equal(h.ops.length, count); assert.match(h.sent.at(-1).Text, /No audio/);
+  h.mic([4]); h.listen(202); assert.equal(h.ops.at(-1).command.conversationId, 'c9');
+});
+test('only FINISH completes a command: an unexplained microphone stop cancels it', () => {
+  for (const order of [['finish', 'stop'], ['stop', 'finish']]) {
+    const h = streamHarness(); h.mic([1]); h.listen(300); const got = h.collect(h.ops.at(-1));
+    for (const step of order) { assert.ok(!got.includes(null)); if (step === 'stop') h.micStop(); else h.finish(300); }
+    assert.deepEqual(got, [[1], null]);
+    h.timers.advance(5000); assert.ok(!h.sent.some(m => m.Type === 4));
+  }
+  const lost = streamHarness(); lost.mic([1]); lost.listen(300); const got = lost.collect(lost.ops.at(-1));
+  lost.micStop(); lost.finish(299); lost.timers.advance(3000);
+  assert.deepEqual(got, [[1]]); assert.match(lost.sent.at(-1).Text, /interrupted/);
+  lost.mic([2]); lost.listen(301); assert.deepEqual(lost.collect(lost.ops.at(-1)), [[2]], 'a new recording works afterwards');
+});
+test('CANCEL drops only the matching command and frees the companion for the next one', () => {
+  const h = streamHarness(); h.mic([1]); h.listen(400);
+  const ops = h.ops.length; h.cancelListen(399); h.mic([9]); h.listen(401);
+  assert.equal(h.ops.length, ops); assert.match(h.sent.at(-1).Text, /still processing/);
+  h.cancelListen(400);
+  const errors = h.sent.filter(m => m.Type === 4).length;
+  h.mic([2]); h.listen(402); assert.equal(h.ops.length, ops + 1);
+  assert.equal(h.sent.filter(m => m.Type === 4).length, errors, 'the watch already knows it cancelled');
+});
+test('a very quick press and a stale configuration are both handled before any audio is sent', () => {
+  const h = streamHarness(); h.mic([1]); h.micStop(); h.listen(500); const got = h.collect(h.ops.at(-1));
+  h.finish(500); assert.deepEqual(got, [[1], null]);
+  const s = streamHarness(); s.mic([1]); const count = s.ops.length;
+  s.handlers.appmessage({payload: {Type: 7, RequestId: 600, SessionId: 99, ConfigRevision: 12345}});
+  assert.equal(s.ops.length, count); assert.match(s.sent.find(m => m.Type === 4).Text, /Settings changed/);
+});
+
+test('audio that goes quiet cancels the command even if every stop message is lost', () => {
+  const h = streamHarness(), chunk = () => h.handlers.audiostream({data: new Uint8Array([7]).buffer});
+  h.mic([1]); h.listen(700); const got = h.collect(h.ops.at(-1));
+  for (let i = 0; i < 100; i++) { h.timers.advance(100); chunk(); }
+  h.timers.advance(2999); assert.ok(!h.sent.some(m => m.Type === 4), 'steady audio and short gaps keep listening');
+  h.timers.advance(1);
+  assert.ok(!got.includes(null)); assert.match(h.sent.at(-1).Text, /interrupted/); assert.equal(h.sent.at(-1).RequestId, 700);
+  h.mic([2]); h.listen(701); assert.equal(h.ops.at(-1).command.audio.claimed, true);
+  // FINISH without a stop event still completes the command shortly after the last audio.
+  const f = streamHarness(); f.mic([1]); f.listen(800); const end = f.collect(f.ops.at(-1));
+  f.finish(800); assert.deepEqual(end, [[1]]); f.timers.advance(500); assert.deepEqual(end, [[1], null]);
 });

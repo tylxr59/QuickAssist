@@ -171,3 +171,56 @@ test('plain, SSML, empty and error replies are readable', () => {
   assert.match(readable({response: {response_type: 'error'}}), /could not/);
   assert.match(readable({}), /no text/);
 });
+
+const {Feed, MAX_BUFFERED_BYTES} = require('../src/pkjs/audio');
+const pcm = (...b) => new Uint8Array(b).buffer;
+function audioHarness() {
+  const feed = new Feed(), heard = [], frames = [];
+  const h = harness({audio: feed, conversationId: 'c1', onHeard: t => heard.push(t)}, {keepAliveMs: 30000});
+  h.ws.send = function(s) { if (typeof s === 'string') this.sent.push(JSON.parse(s)); else frames.push([...new Uint8Array(s)]); };
+  const event = (type, data) => h.ws.receive({type: 'event', id: 1, event: {type, data}});
+  return Object.assign(h, {feed, heard, frames, event, start() { event('run-start', {runner_data: {stt_binary_handler_id: 5}}); }});
+}
+test('spoken commands stream buffered then live audio and run speech-to-text through intent in one request', () => {
+  const h = audioHarness();
+  h.feed.write(pcm(1, 2)); h.auth(); h.feed.write(pcm(3, 4));
+  assert.deepEqual(h.ws.sent[1], {id: 1, type: 'assist_pipeline/run', pipeline: 'p1', start_stage: 'stt', end_stage: 'intent', input: {sample_rate: 16000}, conversation_id: 'c1'});
+  assert.deepEqual(h.frames, [], 'audio waits for the binary handler');
+  h.start(); h.feed.write(pcm(6));
+  assert.deepEqual(h.frames, [[5, 1, 2], [5, 3, 4], [5, 6]]);
+  h.event('stt-vad-end', {timestamp: 900});
+  h.feed.write(pcm(7)); h.feed.end();
+  assert.deepEqual(h.frames.slice(3), [[5]], 'exactly one end marker and no audio after it');
+  h.event('stt-end', {stt_output: {text: 'lights on'}});
+  assert.deepEqual(h.heard, ['', 'lights on']);
+  h.event('intent-end', {intent_output: {conversation_id: 'c2', response: {speech: {plain: {speech: 'Lights on'}}}}});
+  h.event('run-end');
+  assert.deepEqual(h.calls[0].result, {text: 'Lights on', conversationId: 'c2'});
+});
+test('speech ended before Home Assistant is ready is delivered in order', () => {
+  const h = audioHarness();
+  h.feed.write(pcm(1)); h.feed.end(); h.auth(); h.start();
+  assert.deepEqual(h.frames, [[5, 1], [5]]);
+});
+test('speech recognition errors are definitive; lost connections stay uncertain and audio is never resent', () => {
+  for (const [code, expected] of [['stt-no-text-recognized', /No speech detected/], ['stt-provider-missing', /cannot transcribe/], ['stt-stream-failed', /could not transcribe/]]) {
+    const h = audioHarness(); h.auth(); h.start(); h.event('error', {code, message: 'raw'});
+    assert.match(h.calls[0].err.message, expected); assert.doesNotMatch(h.calls[0].err.message, /may have run/);
+  }
+  const rejected = audioHarness(); rejected.auth();
+  rejected.ws.receive({id: 1, type: 'result', success: false, error: {code: 'stt-provider-missing'}});
+  assert.match(rejected.calls[0].err.message, /cannot transcribe/);
+  const noHandler = audioHarness(); noHandler.auth(); noHandler.event('run-start', {});
+  assert.match(noHandler.calls[0].err.message, /did not accept audio/); assert.ok(noHandler.ws.closed);
+  const lost = audioHarness(); lost.auth(); lost.start(); lost.feed.write(pcm(1)); lost.ws.onclose(); lost.feed.write(pcm(2));
+  assert.match(lost.calls[0].err.message, /may have run/); assert.equal(lost.sockets.length, 1); assert.equal(lost.frames.length, 1);
+  const cancelled = audioHarness(); cancelled.auth(); cancelled.start(); cancelled.cancel(); cancelled.feed.end();
+  assert.deepEqual(cancelled.ws.sent.at(-1), {id: 2, type: 'unsubscribe_events', subscription: 1}, 'the run is cancelled explicitly');
+  assert.ok(cancelled.ws.closed); assert.deepEqual(cancelled.frames, []);
+  const unsent = audioHarness(); unsent.cancel(); assert.deepEqual(unsent.ws.sent, []);
+});
+test('an oversized recording is discarded whole rather than trimmed', () => {
+  const feed = new Feed(), got = [];
+  feed.write(new ArrayBuffer(MAX_BUFFERED_BYTES)); feed.write(pcm(1));
+  assert.ok(feed.overflow); feed.attach(c => got.push(c)); assert.deepEqual(got, []);
+});

@@ -28,6 +28,10 @@
       {
         "name": "LocalNetwork",
         "reason": "Reaches Home Assistant if it's on your home network."
+      },
+      {
+        "name": "WatchMicrophone",
+        "reason": "Streams your voice to Home Assistant if you turn on Home Assistant transcription."
       }
     ],
     "targetPlatforms": [
@@ -49,7 +53,9 @@
       "Pipeline",
       "IdleTimeout",
       "ConfigRevision",
-      "SessionId"
+      "SessionId",
+      "Stream",
+      "Timing"
     ],
     "resources": {
       "media": [

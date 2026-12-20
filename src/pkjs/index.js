@@ -1,5 +1,6 @@
 'use strict';
 var keys = require('message_keys');
+var audio = require('./audio');
 var ha = require('./ha');
 var protocol = require('./protocol');
 var timers = require('./timers');
@@ -50,6 +51,10 @@ var watchSession = null, sessionMaxCommandId = 0, rejectedSessionMax = {}, evict
 var sendQueue = [], inFlight = null;
 var configToken = 0, configDelivery = null;
 var pipelineRemovalRef = null;
+// feed: newest microphone recording. listening: the spoken command using one, until speech ends.
+var feed = null, listening = null;
+// Chunks arrive about every 100 ms, so a gap this long means the microphone is off.
+var AUDIO_QUIET_MS = 3000, AUDIO_FINISH_QUIET_MS = 500;
 function recordRejectedCommand(sid, id) {
   if (sid <= evictedSessionFloor) return;
   var prev = rejectedSessionMax[sid] || 0;
@@ -73,7 +78,7 @@ function pruneRejectedBelow(sid) {
 function sameConfig(a, b) {
   return a && b && a.Type === T.CONFIG && b.Type === T.CONFIG &&
     a.RequestId === b.RequestId && a.Ready === b.Ready &&
-    a.IdleTimeout === b.IdleTimeout && a.Assistant === b.Assistant && a.Text === b.Text &&
+    a.IdleTimeout === b.IdleTimeout && a.Stream === b.Stream && a.Timing === b.Timing && a.Assistant === b.Assistant && a.Text === b.Text &&
     a.SessionId === b.SessionId && a.ConfigRevision === b.ConfigRevision;
 }
 function pruneQueue() {
@@ -169,6 +174,8 @@ function buildConfigMessage() {
     RequestId: isPositiveInt32(configRevision) ? configRevision : 0,
     Ready: ready() ? 1 : 0,
     IdleTimeout: idleTimeout(settings.idleTimeout),
+    Stream: settings.stream ? 1 : 0,
+    Timing: settings.timing ? 1 : 0,
     Assistant: p ? p.name.slice(0, 30) : '',
     Text: ready() ? 'Ready' : unreadyText
   };
@@ -242,10 +249,37 @@ function reset(keepWarm) {
   pipelineRemovalRef = null;
   transfer.cancel();
   pruneQueue();
+  stopListening();
   var cancel = cancelOperation; cancelOperation = null;
   if (cancel) cancel();
   if (!keepWarm && client.close) client.close();
 }
+function stopListening() {
+  if (listening) timers.clear(listening.timer);
+  listening = null;
+}
+// Drops a spoken command before its speech ended. Closing the socket makes Home Assistant cancel the run.
+function abandonListening() {
+  var cancel = cancelOperation;
+  stopListening();
+  cancelOperation = null; busy = false; generation++;
+  pruneQueue();
+  if (cancel) cancel();
+}
+// The watch stops the microphone both when the user is done and when something interrupts them.
+// Only its FINISH message makes the speech so far a complete command. Stop events and CANCEL can be
+// lost with the connection, so a command whose audio goes quiet is dropped here as well.
+function settleAudio() {
+  var l = listening;
+  if (!l) return;
+  timers.clear(l.timer);
+  var left = (l.finish ? AUDIO_FINISH_QUIET_MS : AUDIO_QUIET_MS) - (Date.now() - l.feed.lastAt);
+  if (l.finish && (l.feed.stopped || left <= 0)) { stopListening(); l.feed.end(); return; }
+  if (left > 0) { l.timer = timers.set(settleAudio, left); return; }
+  abandonListening();
+  sendError(l.id, l.sessionId, 'Listening was interrupted. If you had finished speaking, check Home Assistant before trying again.');
+}
+function flag(value) { return value === true || value === 1; }
 function parseSettingsResponse(raw) {
   if (typeof raw !== 'string' || !raw) return null;
   var dict;
@@ -273,7 +307,8 @@ function parseSettingsResponse(raw) {
     return {present: true, value: named ? named.value : numeric.value};
   }
   var urlF = readField('Url'), tokenF = readField('Token'), pipeF = readField('Pipeline'), idleF = readField('IdleTimeout');
-  if (!urlF.present || !tokenF.present || urlF.invalid || tokenF.invalid || pipeF.invalid || idleF.invalid) return null;
+  var streamF = readField('Stream'), timingF = readField('Timing');
+  if (!urlF.present || !tokenF.present || urlF.invalid || tokenF.invalid || pipeF.invalid || idleF.invalid || streamF.invalid || timingF.invalid) return null;
   if (typeof urlF.value !== 'string' || typeof tokenF.value !== 'string') return null;
   if (pipeF.present && typeof pipeF.value !== 'string') return null;
   var url = urlF.value.trim(), token = tokenF.value.trim();
@@ -284,7 +319,10 @@ function parseSettingsResponse(raw) {
     if (!pipeline) return null;
   }
   var idle = idleF.present ? idleTimeout(idleF.value) : idleTimeout(settings.idleTimeout);
-  return {url: url, token: token, pipeline: url && token ? pipeline : '', idleTimeout: idle};
+  var next = {url: url, token: token, pipeline: url && token ? pipeline : '', idleTimeout: idle};
+  if (streamF.present ? flag(streamF.value) : settings.stream) next.stream = true;
+  if (timingF.present ? flag(timingF.value) : settings.timing) next.timing = true;
+  return next;
 }
 function discover() {
   validated = false;
@@ -312,6 +350,63 @@ function discover() {
     complete(new Error('Could not start assistant discovery. Reopen QuickAssist and save settings again.'));
   }
 }
+function run(id, sessionId, command, budget) {
+  busy = true;
+  var gen = generation;
+  var expiresAt = Date.now() + budget;
+  command.conversationId = conversationId; command.expiresAt = expiresAt;
+  cancelOperation = client.perform(settings, command, function(err, result) {
+    if (gen !== generation) return;
+    busy = false; cancelOperation = null; stopListening();
+    if (err) {
+      if (err.code === 'pipeline-not-found') {
+        settings.pipeline = '';
+        conversationId = null;
+        status = 'Assistant removed. Open settings to select another assistant.';
+        bumpRevision();
+        if (client.close) client.close();
+        persist();
+        pipelineRemovalRef = {sessionId: sessionId, requestId: id};
+        // Deliver definitive ERROR (with 1 fast retry) before unready CONFIG; CONFIG also carries correlated removal metadata.
+        var errText = err.message.slice(0, 350);
+        var finishPipelineRemoval = function() { if (gen === generation) notify(); };
+        sendError(id, sessionId, errText, gen, finishPipelineRemoval, function() {
+          if (gen !== generation) return;
+          timers.set(function() {
+            if (gen !== generation) return;
+            sendError(id, sessionId, errText, gen, finishPipelineRemoval, finishPipelineRemoval);
+          }, 150);
+        });
+        return;
+      }
+      sendError(id, sessionId, err.message.slice(0, 350), gen);
+      return;
+    }
+    conversationId = result.conversationId;
+    transfer.start(id, result.text, expiresAt, sessionId);
+  });
+}
+function listen(id, sessionId) {
+  var current = feed;
+  if (!current || current.claimed || current.overflow) { sendError(id, sessionId, 'No audio arrived from the watch. Press the middle button to try again.'); return; }
+  var gen = generation, heard = null;
+  current.claimed = true;
+  listening = {id: id, sessionId: sessionId, feed: current, finish: false, timer: null};
+  run(id, sessionId, {
+    audio: current,
+    onHeard: function(text) {
+      if (gen !== generation) return;
+      stopListening();
+      text = text ? protocol.chunks(text, 1000)[0] : '';
+      if (text === heard) return;
+      heard = text;
+      var dict = {Type: T.HEARD, RequestId: id, SessionId: sessionId, Text: text};
+      // Without this the watch keeps listening, so give a failed delivery one more try.
+      send(dict, null, function() { send(dict, null, null, {gen: gen}); }, {gen: gen});
+    }
+  }, 120000);
+  settleAudio();
+}
 Pebble.addEventListener('ready', function() {
   ensureRevisionPersisted();
   if (revisionPersisted && settingsPersisted && !validated && settings.url && settings.token) discover();
@@ -336,6 +431,13 @@ Pebble.addEventListener('webviewclosed', function(e) {
     persist(); notify(); return;
   }
   discover();
+});
+Pebble.addEventListener('audiostreamstart', function() { feed = new audio.Feed(); feed.lastAt = Date.now(); });
+Pebble.addEventListener('audiostream', function(e) { if (feed) { feed.lastAt = Date.now(); feed.write(e.data); } });
+Pebble.addEventListener('audiostreamstop', function() {
+  if (!feed) return;
+  feed.stopped = true;
+  if (listening && listening.feed === feed) settleAudio();
 });
 Pebble.addEventListener('appmessage', function(e) {
   var p = e.payload, type = protocol.value(p, keys, 'Type');
@@ -367,7 +469,13 @@ Pebble.addEventListener('appmessage', function(e) {
     else reset(!busy);
     notify(warm); return;
   }
-  if (type !== T.COMMAND) return;
+  if (type === T.FINISH || type === T.CANCEL) {
+    if (!listening || listening.id !== id || listening.sessionId !== protocol.value(p, keys, 'SessionId')) return;
+    if (type === T.CANCEL) abandonListening();
+    else { listening.finish = true; settleAudio(); }
+    return;
+  }
+  if (type !== T.COMMAND && type !== T.LISTEN) return;
   transfer.expireIfNeeded();
   if (!isPositiveInt32(id)) return;
   var cmdSession = protocol.value(p, keys, 'SessionId');
@@ -413,39 +521,8 @@ Pebble.addEventListener('appmessage', function(e) {
   }
   if (busy || transfer.active) { sendError(id, cmdSession, 'Another request is still processing.', generation); return; }
   if (!ready()) { sendError(id, cmdSession, 'Open phone settings and select an available assistant.', generation); return; }
+  if (type === T.LISTEN) { listen(id, cmdSession); return; }
   var text = protocol.value(p, keys, 'Text');
   if (typeof text !== 'string' || !text.trim() || protocol.bytes(text) > 1024) { sendError(id, cmdSession, 'Dictation is empty or too long. Please try a shorter command.', generation); return; }
-  busy = true;
-  var gen = generation;
-  var expiresAt = Date.now() + 75000;
-  cancelOperation = client.perform(settings, {text: text, conversationId: conversationId, expiresAt: expiresAt}, function(err, result) {
-    if (gen !== generation) return;
-    busy = false; cancelOperation = null;
-    if (err) {
-      if (err.code === 'pipeline-not-found') {
-        settings.pipeline = '';
-        conversationId = null;
-        status = 'Assistant removed. Open settings to select another assistant.';
-        bumpRevision();
-        if (client.close) client.close();
-        persist();
-        pipelineRemovalRef = {sessionId: cmdSession, requestId: id};
-        // Deliver definitive ERROR (with 1 fast retry) before unready CONFIG; CONFIG also carries correlated removal metadata.
-        var errText = err.message.slice(0, 350);
-        var finishPipelineRemoval = function() { if (gen === generation) notify(); };
-        sendError(id, cmdSession, errText, gen, finishPipelineRemoval, function() {
-          if (gen !== generation) return;
-          timers.set(function() {
-            if (gen !== generation) return;
-            sendError(id, cmdSession, errText, gen, finishPipelineRemoval, finishPipelineRemoval);
-          }, 150);
-        });
-        return;
-      }
-      sendError(id, cmdSession, err.message.slice(0, 350), gen);
-      return;
-    }
-    conversationId = result.conversationId;
-    transfer.start(id, result.text, expiresAt, cmdSession);
-  });
+  run(id, cmdSession, {text: text}, 75000);
 });

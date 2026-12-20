@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 typedef void Window;
 typedef void TextLayer;
 typedef void StatusBarLayer;
@@ -21,14 +22,14 @@ enum { DictationSessionStatusSuccess, DictationSessionStatusFailureTranscription
   DictationSessionStatusFailureSystemAborted, DictationSessionStatusFailureNoSpeechDetected };
 enum { MESSAGE_KEY_Type, MESSAGE_KEY_RequestId, MESSAGE_KEY_Text, MESSAGE_KEY_Ready,
   MESSAGE_KEY_Assistant, MESSAGE_KEY_ChunkIndex, MESSAGE_KEY_ChunkLast, MESSAGE_KEY_IdleTimeout,
-  MESSAGE_KEY_ConfigRevision, MESSAGE_KEY_SessionId };
+  MESSAGE_KEY_ConfigRevision, MESSAGE_KEY_SessionId, MESSAGE_KEY_Stream, MESSAGE_KEY_Timing };
 typedef union {
   uint8_t uint8; uint16_t uint16; uint32_t uint32;
   int8_t int8; int16_t int16; int32_t int32;
   char *cstring;
 } Value;
 typedef struct { TupleType type; uint16_t length; Value *value; } Tuple;
-typedef struct { Tuple tuples[12]; Value values[12]; bool present[12]; } DictionaryIterator;
+typedef struct { Tuple tuples[14]; Value values[14]; bool present[14]; } DictionaryIterator;
 static DictionaryIterator out;
 static bool outbox_busy, outbox_send_fail, session_available = true, bt_connected = true;
 static int starts, stops, commands, hellos, acks, warms, show_calls, reschedules;
@@ -79,6 +80,19 @@ static void dictation_session_enable_confirmation(DictationSession *session, boo
 static void dictation_session_enable_error_dialogs(DictationSession *session, bool enabled) {}
 static DictationSessionStatus dictation_session_start(DictationSession *session) { starts++; return DictationSessionStatusSuccess; }
 static void dictation_session_stop(DictationSession *session) { stops++; }
+typedef enum { MicStreamStartOk, MicStreamStartErrBusy } MicStreamStartResult;
+typedef enum { MicStreamStopReasonStopped, MicStreamStopReasonFocusLost, MicStreamStopReasonInterrupted, MicStreamStopReasonPhone } MicStreamStopReason;
+typedef struct { void (*started)(void *); void (*stopped)(MicStreamStopReason, void *); } MicStreamHandlers;
+static int mic_starts, mic_stops, listens, finishes, cancels;
+static bool mic_active, mic_busy, saved_stream;
+static uint32_t last_control_request, last_listen_rev;
+static MicStreamStartResult mic_stream_to_phone_start(MicStreamHandlers handlers, void *context) {
+  if (mic_busy) return MicStreamStartErrBusy;
+  assert(!mic_active && handlers.stopped); mic_starts++; mic_active = true; return MicStreamStartOk;
+}
+static void mic_stream_to_phone_stop(void) { if (mic_active) mic_stops++; mic_active = false; }
+static void persist_write_bool(uint32_t key, bool value) { saved_stream = value; }
+static void time_ms(time_t *sec, uint16_t *ms) { *sec = now / 1000; *ms = now % 1000; }
 static AppMessageResult app_message_outbox_begin(DictionaryIterator **it) {
   if (outbox_busy) return APP_MSG_BUSY;
   memset(&out, 0, sizeof(out)); *it = &out; return APP_MSG_OK;
@@ -120,6 +134,10 @@ static AppMessageResult app_message_outbox_send(void) {
   }
   if (t == 5) acks++;
   if (t == 6) warms++;
+  if (t == 7) { listens++; last_listen_rev = out.values[MESSAGE_KEY_ConfigRevision].uint32; }
+  if (t == 8) finishes++;
+  if (t == 9) cancels++;
+  if (t == 8 || t == 9) last_control_request = out.values[MESSAGE_KEY_RequestId].uint32;
   return APP_MSG_OK;
 }
 static Tuple *dict_find(DictionaryIterator *it, int key) { return it->present[key] ? &it->tuples[key] : NULL; }
@@ -149,6 +167,8 @@ static void reset(void) {
   s_timer = s_start_timer = s_idle_timer = s_working_timer = NULL; s_idle_seconds = 30;
   now = timer_count = exits = pulses = error_buzzes = 0; s_dictation = NULL;
   s_pending[0] = '\0'; s_reply[0] = '\0'; s_reply_len = 0; s_request = 1024; s_config_revision = 0; s_session = 42;
+  s_stream_wanted = s_stream_blocked = s_stream_pending = s_streaming = s_stream_live = s_stream_sent = s_show_timing = s_via_ha = false;
+  s_control = 0; mic_starts = mic_stops = listens = finishes = cancels = 0; mic_active = mic_busy = saved_stream = false;
   starts = stops = commands = hellos = acks = warms = show_calls = reschedules = 0;
   last_command_rev = last_command_session = last_hello_session = 0; last_footer[0] = '\0'; visible_ptr = NULL;
   outbox_busy = outbox_send_fail = false; session_available = bt_connected = true;
@@ -191,7 +211,105 @@ static void configure_timeout(uint32_t seconds) {
   dict_write_int32(&it, MESSAGE_KEY_IdleTimeout, (int32_t)seconds);
   inbox(&it, NULL);
 }
+static void stream_config(uint32_t revision, bool stream, bool timing) {
+  DictionaryIterator it = {0};
+  dict_write_int32(&it, MESSAGE_KEY_Type, CONFIG);
+  dict_write_int32(&it, MESSAGE_KEY_Ready, 1);
+  dict_write_int32(&it, MESSAGE_KEY_RequestId, (int32_t)revision);
+  dict_write_int32(&it, MESSAGE_KEY_Stream, stream ? 1 : 0);
+  dict_write_int32(&it, MESSAGE_KEY_Timing, timing ? 1 : 0);
+  inbox(&it, NULL);
+}
+static void heard(char *text) {
+  DictionaryIterator it = {0};
+  dict_write_int32(&it, MESSAGE_KEY_Type, HEARD);
+  dict_write_int32(&it, MESSAGE_KEY_RequestId, (int32_t)s_request);
+  dict_write_int32(&it, MESSAGE_KEY_SessionId, (int32_t)s_session);
+  it.present[MESSAGE_KEY_Text] = true;
+  it.values[MESSAGE_KEY_Text].cstring = text;
+  it.tuples[MESSAGE_KEY_Text] = (Tuple){TUPLE_CSTRING, (uint16_t)(strlen(text) + 1), &it.values[MESSAGE_KEY_Text]};
+  inbox(&it, NULL);
+}
+// Launch with Home Assistant transcription on, through to live audio being passed on.
+static void begin_stream(void) {
+  reset(); s_stream_wanted = true; start_automatic(NULL); assert(mic_starts == 0);
+  stream_config(1, true, true); stream_started(NULL);
+  assert(s_streaming && s_stream_sent && listens == 1 && starts == 0);
+}
+static void stream_tests(void) {
+  // The phone refuses the microphone before the companion runs, so it opens only after CONFIG.
+  // LISTEN then needs live audio and a free outbox, and is sent once.
+  reset(); s_stream_wanted = true; start_automatic(NULL); deadline(15000);
+  assert(mic_starts == 0 && starts == 0 && s_stream_pending && !s_listening);
+  select_click(NULL, NULL); assert(mic_starts == 0 && s_stream_pending);
+  stream_config(7, true, false); assert(mic_starts == 1 && listens == 0 && s_listening && !s_stream_pending);
+  select_click(NULL, NULL); assert(finishes == 0 && mic_active);
+  outbox_busy = true; stream_started(NULL); assert(listens == 0);
+  outbox_busy = false; outbox_sent(NULL, NULL); assert(listens == 1 && last_listen_rev == 7 && last_deadline == MAX_LISTEN_MS);
+  stream_config(7, true, false); outbox_sent(NULL, NULL); assert(listens == 1 && mic_active && mic_starts == 1);
+  // A pending start dies with the wait for the companion: timeout, disconnect, or unready settings.
+  reset(); s_stream_wanted = true; start_automatic(NULL); deadline(15000); advance(15000);
+  assert(strstr(shown, "Phone companion unavailable") != NULL); stream_config(1, true, false); assert(mic_starts == 0);
+  reset(); s_stream_wanted = true; start_automatic(NULL); bt_handler(false); bt_handler(true); stream_config(1, true, false); assert(mic_starts == 0);
+  reset(); s_stream_wanted = true; start_automatic(NULL); config(false, 1); stream_config(2, true, false); assert(mic_starts == 0);
+  // Waiting for the companion is part of the measured time.
+  reset(); s_stream_wanted = true; start_automatic(NULL); advance(900); stream_config(1, true, true); stream_started(NULL);
+  advance(1100); heard("hi"); reply_chunk_text(0, true, "Ok"); assert(strstr(shown, "2.0s, text 2.0s") != NULL);
+
+  // Home Assistant hears the end of speech; the transcript, then the reply with its timing, follow.
+  begin_stream(); advance(2000); heard("");
+  assert(!mic_active && s_busy && !s_listening && finishes == 0 && cancels == 0);
+  advance(500); heard("turn on lamp"); assert(strcmp(shown, "turn on lamp") == 0);
+  advance(1200); reply_chunk_text(0, true, "Done");
+  assert(s_complete && pulses == 1 && strcmp(shown, "Done\n\nHA 3.7s, text 2.5s") == 0);
+  advance(1000); select_click(NULL, NULL); assert(mic_starts == 2 && s_streaming && warms == 1);
+
+  // The middle button ends speech explicitly, once, even while the outbox is busy.
+  begin_stream(); outbox_busy = true; select_click(NULL, NULL);
+  assert(!mic_active && s_busy && finishes == 0);
+  select_click(NULL, NULL); outbox_busy = false; outbox_sent(NULL, NULL); outbox_sent(NULL, NULL);
+  assert(finishes == 1 && last_control_request == s_request && cancels == 0);
+  outbox_failed(&out, APP_MSG_BUSY, NULL); assert(!s_busy && s_uncertain && finishes == 1);
+
+  // A notification or other interruption must never turn half a sentence into a command.
+  begin_stream(); uint32_t id = s_request; mic_active = false;
+  stream_stopped(MicStreamStopReasonFocusLost, NULL);
+  assert(cancels == 1 && finishes == 0 && last_control_request == id && s_request != id);
+  assert(!s_listening && !s_busy && !s_timer && strstr(shown, "interrupted") != NULL);
+  // The held cancellation always goes out before the next recording starts.
+  begin_stream(); outbox_busy = true; mic_active = false; stream_stopped(MicStreamStopReasonFocusLost, NULL);
+  select_click(NULL, NULL); stream_started(NULL); assert(cancels == 0 && listens == 1);
+  outbox_busy = false; outbox_sent(NULL, NULL); assert(cancels == 1 && listens == 2);
+
+  // A refusal falls back to phone dictation for the rest of this launch; a disconnect does not.
+  reset(); s_stream_wanted = true; start_automatic(NULL); stream_config(1, true, true); mic_active = false;
+  stream_stopped(MicStreamStopReasonPhone, NULL);
+  assert(s_stream_blocked && starts == 1 && s_listening && !s_streaming);
+  advance(3000); dictation_result(NULL, 0, "hello", NULL);
+  advance(1000); reply_chunk_text(0, true, "Hi");
+  assert(commands == 1 && strcmp(shown, "Hi\n\nPhone 4.0s, text 3.0s") == 0);
+  select_click(NULL, NULL); assert(mic_starts == 1 && starts == 2);
+  reset(); s_stream_wanted = true; start_automatic(NULL); stream_config(1, true, false); bt_connected = false; mic_active = false;
+  stream_stopped(MicStreamStopReasonPhone, NULL); assert(starts == 0 && !s_stream_blocked && !s_listening);
+  reset(); s_stream_wanted = mic_busy = true; start_automatic(NULL); stream_config(1, true, false); assert(starts == 1 && !s_streaming);
+
+  // Errors while listening stop the microphone; timeouts, settings changes and disconnects drop the command.
+  begin_stream(); reply_error_text("No speech detected."); assert(!mic_active && !s_busy && cancels == 0 && strstr(shown, "No speech"));
+  begin_stream(); advance(MAX_LISTEN_MS); assert(!mic_active && cancels == 1 && !s_busy && strstr(shown, "Stopped listening"));
+  begin_stream(); stream_config(2, true, false); assert(!mic_active && cancels == 1 && !s_busy && !s_uncertain);
+  begin_stream(); bt_handler(false); assert(!mic_active && cancels == 0 && strstr(shown, "If you had finished") != NULL);
+  heard("late"); assert(strstr(shown, "late") == NULL);
+  begin_stream(); outbox_failed(&out, APP_MSG_BUSY, NULL); assert(!mic_active && !s_busy && s_uncertain);
+  reset(); s_stream_wanted = true; start_automatic(NULL); stream_config(1, true, false);
+  advance(15000); assert(!mic_active && cancels == 0 && strstr(shown, "Phone companion unavailable") != NULL);
+
+  // The setting is remembered for the next launch, and turning it off mid-launch switches to the phone.
+  reset(); start_automatic(NULL); stream_config(1, true, false); assert(saved_stream && starts == 1 && s_listening && mic_starts == 0);
+  reset(); s_stream_wanted = saved_stream = true; start_automatic(NULL); stream_config(1, false, false);
+  assert(!saved_stream && !mic_active && listens == 0 && cancels == 0 && starts == 1 && s_listening);
+}
 int main(void) {
+  stream_tests();
   // Readiness while listening must preserve the active session, including duplicates.
   reset(); start_automatic(NULL); assert(s_listening && starts == 1 && !s_received_config);
   config(true, 1); config(true, 1); assert(s_listening && stops == 0 && starts == 1);

@@ -160,7 +160,7 @@ test('existing mobile settings reconnect in place, escape script tags, validate 
 });
 
 test('form submit redirects to allowed localhost /close? target and rejects external return_to targets', {skip: !chromium()}, () => {
-  const html = decodeDataUrl(settingsPage.buildUrl({url: 'https://ha.test', token: 'secret', pipeline: 'p1', idleTimeout: 60}, [{id: 'p1', name: 'AI'}]));
+  const html = decodeDataUrl(settingsPage.buildUrl({url: 'https://ha.test', token: 'secret', pipeline: 'p1', idleTimeout: 60, stream: true}, [{id: 'p1', name: 'AI'}]));
   // Intercept location navigation cleanly by rewriting window.location.href assignment in a copy for verification
   const instrumented = html.replace('window.location.href=', 'window.__redirected=');
   const mock = `<script>
@@ -180,7 +180,7 @@ test('form submit redirects to allowed localhost /close? target and rejects exte
         var redir = window.__redirected || '';
         if (redir.indexOf(${JSON.stringify(expectedPrefix)}) !== 0) throw new Error('Unexpected redirect: ' + redir);
         var payload = JSON.parse(decodeURIComponent(redir.slice(${expectedPrefix.length})));
-        if (payload.Url !== 'https://ha.test' || payload.Token !== 'secret' || payload.Pipeline !== 'p1' || payload.IdleTimeout !== 60) throw new Error('Bad payload');
+        if (payload.Url !== 'https://ha.test' || payload.Token !== 'secret' || payload.Pipeline !== 'p1' || payload.IdleTimeout !== 60 || payload.Stream !== 1 || payload.Timing !== 0) throw new Error('Bad payload');
         document.body.textContent='ONBOARDING_PASS';
       }catch(e){document.body.textContent='ONBOARDING_FAIL: '+e.message;}
     },100);

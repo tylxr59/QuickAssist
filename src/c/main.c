@@ -4,12 +4,14 @@
 #define MAX_REPLY 8192
 #define MAX_INT32 0x7FFFFFFFu
 #define PERSIST_KEY_SESSION 1
+#define PERSIST_KEY_STREAM 2
+#define MAX_LISTEN_MS 45000
 #define SCREEN_WIDTH 200
 #define TEXT_INSET 16
 #define TEXT_WIDTH 168
 #define VIEW_TOP 28
 #define VIEW_HEIGHT 140
-enum { HELLO, CONFIG, COMMAND, CHUNK, ERROR, ACK, WARM };
+enum { HELLO, CONFIG, COMMAND, CHUNK, ERROR, ACK, WARM, LISTEN, FINISH, CANCEL, HEARD };
 static Window *s_window;
 static TextLayer *s_title, *s_text, *s_footer;
 static StatusBarLayer *s_status;
@@ -27,6 +29,15 @@ static uint16_t s_next_chunk;
 static bool s_ready, s_busy, s_listening, s_auto_started, s_received_config, s_had_config, s_complete;
 static bool s_has_pending, s_disconnected, s_uncertain, s_initial_launch = true;
 static bool s_can_up, s_can_down;
+// Home Assistant transcription: the phone companion forwards live microphone audio.
+static bool s_stream_wanted;   // Phone setting, remembered so the next launch can listen right away.
+static bool s_stream_blocked;  // The phone refused the microphone; use phone dictation until relaunch.
+static bool s_stream_pending;  // Waiting for the companion before opening the microphone.
+static bool s_streaming, s_stream_live, s_stream_sent;
+static uint8_t s_control;      // FINISH or CANCEL waiting for the outbox.
+static uint32_t s_control_request;
+static bool s_show_timing, s_via_ha;
+static uint32_t s_listen_at, s_text_at;
 
 static void user_activity(ClickRecognizerRef recognizer, void *context);
 
@@ -60,6 +71,7 @@ static void draw_controls(Layer *layer, GContext *ctx) {
     for (int x = 23; x <= 43; x += 10) graphics_fill_circle(ctx, GPoint(x, voice_y), 2);
     return;
   }
+  if (s_streaming) return; // The system draws its own microphone badge here.
   const int heights[] = {6, 16, 26, 12, 20, 8};
   for (unsigned int i = 0; i < ARRAY_LENGTH(heights); i++) {
     graphics_fill_rect(ctx, GRect(18 + i * 6, voice_y - heights[i] / 2, 4, heights[i]), 2, GCornersAll);
@@ -140,6 +152,11 @@ static bool tuple_cstr(const Tuple *t, const char **out, size_t *len) {
   if (len) *len = n;
   return true;
 }
+static uint32_t now_ms(void) {
+  time_t sec; uint16_t ms;
+  time_ms(&sec, &ms);
+  return (uint32_t)sec * 1000u + ms;
+}
 static void working_slow(void *context) {
   s_working_timer = NULL;
   if (s_busy) footer("Still working…");
@@ -163,17 +180,18 @@ static void restart_idle_timer(void) {
 static void user_activity(ClickRecognizerRef recognizer, void *context) {
   if (s_idle_timer) restart_idle_timer();
 }
+static void end_listening(bool cancel);
 static void cancel_timer(void) { if (s_timer) { app_timer_cancel(s_timer); s_timer = NULL; } }
 static void timeout(void *context) {
   s_timer = NULL;
   cancel_working_timer();
-  bool was_processing = s_busy, had_command = s_busy || s_has_pending;
+  bool was_processing = s_busy, was_streaming = s_streaming && s_stream_sent, had_command = s_busy || s_has_pending;
   if (was_processing) s_uncertain = true;
   s_has_pending = false; s_pending[0] = '\0';
-  if (s_listening && s_dictation) { s_listening = false; dictation_session_stop(s_dictation); }
-  s_listening = false; s_busy = false; s_initial_launch = false;
+  end_listening(true);
+  s_busy = false; s_initial_launch = false;
   advance_request_id(); // Late results must not overwrite this error.
-  show(was_processing ? "Request timed out. It may have run. Check Home Assistant before trying again." : "Phone companion unavailable. Check Bluetooth and press the middle button to retry.");
+  show(was_processing ? "Request timed out. It may have run. Check Home Assistant before trying again." : was_streaming ? "Stopped listening. Press the middle button to try a shorter command." : "Phone companion unavailable. Check Bluetooth and press the middle button to retry.");
   footer(s_received_config ? "Speak" : "Reconnect");
   if (had_command) buzz(false);
 }
@@ -186,6 +204,33 @@ static void send_signal(uint8_t msg_type) {
   app_message_outbox_send();
 }
 static void send_hello(void) { send_signal(HELLO); }
+// FINISH makes the speech so far a command; CANCEL drops it. Neither is sent before LISTEN.
+static void send_control(void) {
+  DictionaryIterator *it;
+  if (!s_control || app_message_outbox_begin(&it) != APP_MSG_OK) return;
+  if (dict_write_uint8(it, MESSAGE_KEY_Type, s_control) != DICT_OK ||
+      dict_write_uint32(it, MESSAGE_KEY_RequestId, s_control_request) != DICT_OK ||
+      dict_write_uint32(it, MESSAGE_KEY_SessionId, s_session) != DICT_OK) return;
+  if (app_message_outbox_send() == APP_MSG_OK) s_control = 0;
+}
+static void queue_control(uint8_t type) {
+  s_control = type; s_control_request = s_request;
+  send_control();
+}
+// Stops whichever recognizer is running. Cancelling also drops a command Home Assistant is still hearing.
+static void end_listening(bool cancel) {
+  s_stream_pending = false;
+  if (s_streaming) {
+    bool sent = s_stream_sent;
+    s_streaming = s_stream_live = s_stream_sent = false;
+    mic_stream_to_phone_stop();
+    if (cancel && sent) queue_control(CANCEL);
+  } else if (s_listening && s_dictation) {
+    s_listening = false;
+    dictation_session_stop(s_dictation);
+  }
+  s_listening = false;
+}
 static void dictate(void);
 static void dictation_result(DictationSession *session, DictationSessionStatus status, char *text, void *context);
 static void start_automatic(void *context) { s_start_timer = NULL; dictate(); }
@@ -193,13 +238,14 @@ static void bt_handler(bool connected) {
   if (!s_session) return;
   if (!connected) {
     if (s_start_timer) { app_timer_cancel(s_start_timer); s_start_timer = NULL; }
+    s_control = 0; s_stream_pending = false;
     s_ready = false; s_received_config = false; s_disconnected = true; s_initial_launch = false;
     if (s_listening) {
+      bool heard_some = s_streaming && s_stream_sent;
       cancel_timer();
-      s_listening = false;
-      if (s_dictation) dictation_session_stop(s_dictation);
+      end_listening(false);
       advance_request_id();
-      show("Phone disconnected. Check Bluetooth and press the middle button to retry.");
+      show(heard_some ? "Phone disconnected. If you had finished speaking, check Home Assistant before trying again." : "Phone disconnected. Check Bluetooth and press the middle button to retry.");
       footer("Reconnect");
     } else if (s_has_pending) {
       cancel_timer();
@@ -234,12 +280,81 @@ static void bt_handler(bool connected) {
     }
   }
 }
+// Asks the companion to pass the live audio to Home Assistant. It buffers what is said until then.
+static void send_listen(void) {
+  if (!s_streaming || !s_stream_live || s_stream_sent || !s_ready || s_control) return;
+  DictionaryIterator *it;
+  if (app_message_outbox_begin(&it) != APP_MSG_OK) return;
+  uint32_t next_req = s_request >= MAX_INT32 - 1 ? 1 : (s_request + 1);
+  bool ok = dict_write_uint8(it, MESSAGE_KEY_Type, LISTEN) == DICT_OK &&
+      dict_write_uint32(it, MESSAGE_KEY_RequestId, next_req) == DICT_OK &&
+      dict_write_uint32(it, MESSAGE_KEY_SessionId, s_session) == DICT_OK &&
+      dict_write_uint32(it, MESSAGE_KEY_ConfigRevision, s_config_revision) == DICT_OK;
+  if (!ok || app_message_outbox_send() != APP_MSG_OK) {
+    cancel_timer(); end_listening(false); advance_request_id();
+    show("Could not send. Check your phone connection."); footer("Speak"); return;
+  }
+  s_request = next_req; s_next_chunk = 0; s_reply_len = 0;
+  s_stream_sent = true;
+  deadline(MAX_LISTEN_MS);
+}
+static void stream_started(void *context) {
+  if (!s_streaming) return;
+  s_stream_live = true;
+  show("Speak now.\nPress the middle button when you're done."); footer("Listening…");
+  send_listen();
+}
+static void stream_stopped(MicStreamStopReason reason, void *context) {
+  if (!s_streaming) return;
+  bool refused = !s_stream_live && reason == MicStreamStopReasonPhone;
+  end_listening(true);
+  if (refused && connection_service_peek_pebble_app_connection()) {
+    // Permission not granted yet, or the phone app is too old to stream.
+    s_stream_blocked = true;
+    dictate();
+    return;
+  }
+  s_initial_launch = false;
+  cancel_timer(); advance_request_id();
+  show("Listening was interrupted. If you had finished speaking, check Home Assistant before trying again.");
+  footer(s_received_config ? "Speak" : "Reconnect");
+}
+static bool start_stream(void) {
+  if (!s_stream_wanted || s_stream_blocked) return false;
+  if (!s_received_config) {
+    // The phone refuses the microphone outright until the companion is running, and CONFIG proves it is.
+    s_stream_pending = true;
+    show("Getting the microphone ready…"); footer("Wait to speak");
+    return true;
+  }
+  if (mic_stream_to_phone_start((MicStreamHandlers){.started = stream_started, .stopped = stream_stopped}, NULL) != MicStreamStartOk) return false;
+  s_streaming = s_listening = s_auto_started = true;
+  s_stream_live = s_stream_sent = false;
+  show("Getting the microphone ready…"); footer("Wait to speak");
+  deadline(15000);
+  return true;
+}
+// Speech is over, so the command may run from here on.
+static void start_processing(void) {
+  end_listening(false);
+  s_busy = true; s_complete = false; s_initial_launch = false;
+  show("Transcribing…"); footer("Thinking…");
+  deadline(80000);
+  cancel_working_timer();
+  s_working_timer = app_timer_register(12000, working_slow, NULL);
+}
 static void dictate(void) {
   if (s_busy || s_listening || s_has_pending || !s_session) return;
   cancel_idle_timer();
   s_complete = false; s_uncertain = false;
   if (s_disconnected) { show("Phone disconnected. Check Bluetooth and press the middle button to retry."); footer("Reconnect"); return; }
   if (s_received_config && !s_ready) { show("Open QuickAssist settings on your phone to connect your voice assistant."); return; }
+  // Time spent waiting for the companion counts, so both paths are measured from the same point.
+  if (!s_stream_pending) s_listen_at = now_ms();
+  s_stream_pending = false;
+  s_text_at = s_listen_at;
+  s_via_ha = start_stream();
+  if (s_via_ha) return;
   if (!s_dictation) s_dictation = dictation_session_create(0, dictation_result, NULL);
   if (!s_dictation) { show("Dictation unavailable. Check the phone connection and speech service."); return; }
   dictation_session_enable_confirmation(s_dictation, false);
@@ -283,6 +398,7 @@ static void dictation_result(DictationSession *session, DictationSessionStatus s
     footer("Speak"); return;
   }
   if (!text || !text[0]) { show("No speech detected. Please try again."); return; }
+  s_text_at = now_ms();
   if (strlen(text) > MAX_TRANSCRIPT) { show("Command too long. Please try a shorter command."); return; }
   snprintf(s_pending, sizeof(s_pending), "%s", text);
   s_has_pending = true;
@@ -293,7 +409,24 @@ static void dictation_result(DictationSession *session, DictationSessionStatus s
     deadline(15000);
   }
 }
+// Compares both transcription paths from the moment listening was requested.
+static void append_timing(void) {
+  if (!s_show_timing) return;
+  uint32_t total = now_ms() - s_listen_at, text = s_text_at - s_listen_at;
+  if (total < text) return;
+  char line[64];
+  int len = snprintf(line, sizeof(line), "\n\n%s %u.%us, text %u.%us", s_via_ha ? "HA" : "Phone",
+      (unsigned)(total / 1000), (unsigned)(total % 1000 / 100), (unsigned)(text / 1000), (unsigned)(text % 1000 / 100));
+  if (len <= 0 || (size_t)len >= sizeof(line) || s_reply_len + len > MAX_REPLY) return;
+  memcpy(s_reply + s_reply_len, line, len + 1);
+  s_reply_len += len;
+}
 static void select_click(ClickRecognizerRef recognizer, void *context) {
+  if (s_streaming && s_stream_sent) {
+    start_processing();
+    queue_control(FINISH);
+    return;
+  }
   if (s_busy || s_listening || s_has_pending || !s_session) return;
   if (!connection_service_peek_pebble_app_connection()) { bt_handler(false); return; }
   s_disconnected = false; s_initial_launch = false;
@@ -333,6 +466,13 @@ static void inbox(DictionaryIterator *it, void *context) {
     s_had_config = true;
     s_disconnected = false;
     s_ready = now_ready;
+    uint32_t stream_val = 0, timing_val = 0;
+    s_show_timing = tuple_uint(dict_find(it, MESSAGE_KEY_Timing), &timing_val) && timing_val != 0;
+    bool stream = tuple_uint(dict_find(it, MESSAGE_KEY_Stream), &stream_val) && stream_val != 0;
+    if (stream != s_stream_wanted) {
+      s_stream_wanted = stream;
+      persist_write_bool(PERSIST_KEY_STREAM, stream);
+    }
     const char *assistant = NULL;
     size_t assistant_len = 0;
     if (tuple_cstr(dict_find(it, MESSAGE_KEY_Assistant), &assistant, &assistant_len) && assistant_len > 0) {
@@ -351,8 +491,8 @@ static void inbox(DictionaryIterator *it, void *context) {
       cancel_working_timer();
       s_has_pending = false; s_pending[0] = '\0';
       s_complete = false;
-      if (s_listening && s_dictation) { s_listening = false; dictation_session_stop(s_dictation); }
-      s_listening = false; s_busy = false; advance_request_id();
+      end_listening(true);
+      s_busy = false; advance_request_id();
       if (was_busy) {
         uint32_t cfg_session = 0, rejected_req = 0;
         bool definitive_reject = !s_ready && has_text && strstr(msg_text, "Assistant removed") &&
@@ -380,6 +520,7 @@ static void inbox(DictionaryIterator *it, void *context) {
     }
     if (!s_ready) { show(has_text ? msg_text : "Configure QuickAssist on your phone."); footer("Set up on phone"); }
     else if (s_has_pending) { deadline(15000); send_pending(); }
+    else if (s_stream_pending) dictate();
     else if (s_listening) footer("Listening…");
     else if (s_initial_launch && !s_auto_started && !s_start_timer) { footer("Speak"); s_start_timer = app_timer_register(10, start_automatic, NULL); }
     else { show("Press the middle button to speak."); footer("Speak"); }
@@ -388,7 +529,14 @@ static void inbox(DictionaryIterator *it, void *context) {
   uint32_t req_id = 0, resp_session = 0;
   if (!tuple_uint(dict_find(it, MESSAGE_KEY_RequestId), &req_id) || req_id != s_request) return;
   if (s_session && (!tuple_uint(dict_find(it, MESSAGE_KEY_SessionId), &resp_session) || resp_session != s_session)) return;
-  if (msg_type == ERROR && s_busy) {
+  // Any answer to the current request means Home Assistant has stopped listening.
+  if (s_streaming && s_stream_sent && (msg_type == HEARD || msg_type == ERROR || msg_type == CHUNK)) start_processing();
+  if (msg_type == HEARD) {
+    if (!s_busy || !msg_text_len || msg_text_len > MAX_TRANSCRIPT) return;
+    s_text_at = now_ms();
+    snprintf(s_pending, sizeof(s_pending), "%s", msg_text);
+    show_pending();
+  } else if (msg_type == ERROR && s_busy) {
     cancel_working_timer(); cancel_timer(); s_busy = false; advance_request_id();
     if (has_text && strstr(msg_text, "may have run")) s_uncertain = true;
     show(has_text ? msg_text : "Home Assistant request failed."); footer("Speak"); buzz(false);
@@ -407,19 +555,24 @@ static void inbox(DictionaryIterator *it, void *context) {
     s_next_chunk++;
     if (last != 0) {
       cancel_working_timer();
-      s_complete = true; s_busy = false; cancel_timer(); show(s_reply); footer("Ask again"); restart_idle_timer();
+      s_complete = true; s_busy = false; cancel_timer(); append_timing(); show(s_reply); footer("Ask again"); restart_idle_timer();
       buzz(true);
     }
   }
 }
-static void outbox_sent(DictionaryIterator *it, void *context) { if (s_session) send_pending(); }
+static void flush_outbox(void) { send_control(); send_listen(); send_pending(); }
+static void outbox_sent(DictionaryIterator *it, void *context) { if (s_session) flush_outbox(); }
 static void outbox_failed(DictionaryIterator *it, AppMessageResult reason, void *context) {
   if (!s_session) return;
   uint32_t msg_type = 0;
-  if (tuple_uint(dict_find(it, MESSAGE_KEY_Type), &msg_type) && msg_type == COMMAND && s_busy) {
+  uint32_t req_id = 0;
+  bool current = tuple_uint(dict_find(it, MESSAGE_KEY_Type), &msg_type) &&
+      tuple_uint(dict_find(it, MESSAGE_KEY_RequestId), &req_id) && req_id == s_request;
+  if (current && (msg_type == LISTEN || msg_type == FINISH) && (s_busy || s_streaming)) start_processing();
+  if (current && (msg_type == COMMAND || msg_type == LISTEN || msg_type == FINISH) && s_busy) {
     cancel_working_timer(); cancel_timer(); s_busy = false; advance_request_id(); s_uncertain = true;
     show("Phone delivery failed. The command may have run; check Home Assistant."); footer("Speak"); buzz(false);
-  } else send_pending();
+  } else flush_outbox();
 }
 static void init(void) {
   // Open AppMessage as early as possible so startup CONFIG arrives before UI setup finishes.
@@ -487,12 +640,14 @@ static void init(void) {
   }
   show("Connecting to phone…"); footer("Connecting…");
   s_dictation = dictation_session_create(0, dictation_result, NULL);
+  s_stream_wanted = persist_exists(PERSIST_KEY_STREAM) && persist_read_bool(PERSIST_KEY_STREAM);
   send_hello(); deadline(15000);
   s_start_timer = app_timer_register(10, start_automatic, NULL);
 }
 static void deinit(void) {
   connection_service_unsubscribe();
   cancel_working_timer(); cancel_idle_timer(); cancel_timer(); if (s_start_timer) app_timer_cancel(s_start_timer);
+  mic_stream_to_phone_stop();
   if (s_dictation) dictation_session_destroy(s_dictation);
   text_layer_destroy(s_text); scroll_layer_destroy(s_scroll); text_layer_destroy(s_title); text_layer_destroy(s_footer);
   layer_destroy(s_controls); status_bar_layer_destroy(s_status); window_destroy(s_window);

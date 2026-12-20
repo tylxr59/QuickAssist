@@ -85,6 +85,13 @@ function readable(output) {
   }
   return output && output.response && output.response.response_type === 'error' ? 'The assistant could not handle that request.' : 'Done. The assistant returned no text.';
 }
+// These codes mean speech recognition failed, so Home Assistant never reached the command itself.
+function speechError(code) {
+  if (code === 'stt-no-text-recognized') return 'No speech detected. Press the middle button to try again.';
+  if (code === 'stt-provider-missing' || code === 'stt-provider-unsupported-metadata') return 'This assistant cannot transcribe speech. Add speech-to-text to it in Home Assistant, or turn off Home Assistant transcription in QuickAssist settings.';
+  if (code === 'stt-stream-failed') return 'Home Assistant could not transcribe that. Press the middle button to try again.';
+  return '';
+}
 // Optional connection pre-warming and short idle reuse avoid repeated TLS/auth
 // handshakes. Never reconnect or replay after a command dispatch is attempted.
 function Client(Socket, timers, options) {
@@ -175,7 +182,7 @@ Client.prototype.openPool = function(wsUrl, token, reused) {
     if (m.type === 'result') {
       if (!m.success) {
         var code = m.error && m.error.code;
-        var err = new Error(code === 'pipeline-not-found' ? 'Assistant removed. Select another in settings.' : 'Home Assistant rejected the request. Check permissions and assistant settings.');
+        var err = new Error(speechError(code) || (code === 'pipeline-not-found' ? 'Assistant removed. Select another in settings.' : 'Home Assistant rejected the request. Check permissions and assistant settings.'));
         if (code) err.code = code;
         pool.active = null;
         if (code !== 'pipeline-not-found' && self.keepAliveDelay() > 0 && (ws.readyState === undefined || ws.readyState === 1)) self.armIdle(pool, self.keepAliveDelay());
@@ -196,13 +203,20 @@ Client.prototype.openPool = function(wsUrl, token, reused) {
     if (active.command && m.type === 'event' && m.event) {
       if (m.event.type === 'error') {
         var evCode = m.event.data && m.event.data.code;
-        var evErr = new Error('Assistant failed: ' + (m.event.data && m.event.data.message || 'check Home Assistant.'));
+        var evErr = new Error(speechError(evCode) || 'Assistant failed: ' + (m.event.data && m.event.data.message || 'check Home Assistant.'));
         if (evCode) evErr.code = evCode;
         pool.active = null;
         if (self.keepAliveDelay() > 0 && (ws.readyState === undefined || ws.readyState === 1)) self.armIdle(pool, self.keepAliveDelay());
         else self.destroyPool(pool);
         active.finish(evErr);
         return;
+      }
+      if (active.command.audio) {
+        if (m.event.type === 'run-start' && !active.streaming) self.streamAudio(pool, active, m.event.data);
+        if (m.event.type === 'stt-vad-end') self.speechEnded(active, '');
+        if (m.event.type === 'stt-end') self.speechEnded(active, m.event.data && m.event.data.stt_output && m.event.data.stt_output.text || '');
+        // Forwarding audio can fail synchronously and finish the operation.
+        if (active.finished) return;
       }
       if (m.event.type === 'intent-end') active.output = m.event.data && m.event.data.intent_output;
       if (m.event.type === 'run-end') {
@@ -222,6 +236,40 @@ Client.prototype.openPool = function(wsUrl, token, reused) {
   };
   return pool;
 };
+Client.prototype.streamAudio = function(pool, op, data) {
+  var self = this;
+  var handler = data && data.runner_data && data.runner_data.stt_binary_handler_id;
+  if (typeof handler !== 'number' || !(handler >= 0 && handler <= 255)) {
+    pool.active = null; this.destroyPool(pool);
+    op.finish(new Error('Home Assistant did not accept audio. Update Home Assistant and try again.'));
+    return;
+  }
+  op.streaming = true;
+  op.command.audio.attach(function(chunk) {
+    if (op.finished || op.audioDone || !pool.ws) return;
+    if (!chunk) op.audioDone = true;
+    var size = chunk ? chunk.byteLength : 0;
+    // Home Assistant reads the first byte as the handler; a frame with nothing else ends the audio.
+    var frame = new Uint8Array(size + 1);
+    frame[0] = handler;
+    if (size) frame.set(new Uint8Array(chunk), 1);
+    try { pool.ws.send(frame.buffer); }
+    catch (_) {
+      if (pool.active === op) pool.active = null;
+      self.destroyPool(pool);
+      op.finish(new Error('Connection lost. The command may have run; check Home Assistant.'));
+      return;
+    }
+    if (!chunk) op.deadline(60000);
+  });
+};
+// Home Assistant may hear the end of speech itself, or only report the transcript afterwards.
+Client.prototype.speechEnded = function(op, text) {
+  op.command.audio.end();
+  if (op.finished) return;
+  op.deadline(60000);
+  if (op.command.onHeard) op.command.onHeard(text);
+};
 Client.prototype.dispatch = function(pool, op) {
   if (op.finished) return;
   var remaining = op.deadlineAt - Date.now();
@@ -232,8 +280,11 @@ Client.prototype.dispatch = function(pool, op) {
     return;
   }
   op.id = pool.nextId++;
-  op.deadline(Math.min(op.command ? 60000 : 10000, remaining));
-  var request = op.command
+  // A spoken command gets its 60 seconds once speech ends; until then only the overall budget applies.
+  op.deadline(op.command && op.command.audio ? remaining : Math.min(op.command ? 60000 : 10000, remaining));
+  var request = op.command && op.command.audio
+    ? {id: op.id, type: 'assist_pipeline/run', pipeline: op.settings.pipeline, start_stage: 'stt', end_stage: 'intent', input: {sample_rate: 16000}}
+    : op.command
     ? {id: op.id, type: 'assist_pipeline/run', pipeline: op.settings.pipeline, start_stage: 'intent', end_stage: 'intent', input: {text: op.command.text}}
     : {id: op.id, type: 'assist_pipeline/pipeline/list'};
   if (op.command && op.command.conversationId) request.conversation_id = op.command.conversationId;
@@ -310,7 +361,7 @@ Client.prototype.perform = function(settings, command, callback) {
   var self = this, wsUrl;
   try { wsUrl = endpoint(settings.url); }
   catch (_) { callback(new Error('Cannot connect. Check your Home Assistant URL.')); return function() {}; }
-  var maxBudget = command ? 65000 : 10000;
+  var maxBudget = command ? (command.audio ? 110000 : 65000) : 10000;
   var deadlineAt = command && command.expiresAt ? Math.min(command.expiresAt, Date.now() + maxBudget) : Date.now() + maxBudget;
   var op = {
     settings: settings, wsUrl: wsUrl, command: command, callback: callback,
@@ -352,6 +403,10 @@ Client.prototype.perform = function(settings, command, callback) {
   }
   return function() {
     var p = op.pool; op.pool = null;
+    // Cancel speech explicitly: Home Assistant can take seconds to notice a closed connection.
+    if (p && command && command.audio && op.sent && !op.finished && p.ws) {
+      try { p.ws.send(JSON.stringify({id: p.nextId++, type: 'unsubscribe_events', subscription: op.id})); } catch (_) {}
+    }
     if (p) { if (p.active === op) p.active = null; self.destroyPool(p); }
     op.finish(new Error('Configuration changed. Start a new command.'));
   };

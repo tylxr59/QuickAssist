@@ -1,5 +1,5 @@
 'use strict';
-var TYPE = {HELLO: 0, CONFIG: 1, COMMAND: 2, CHUNK: 3, ERROR: 4, ACK: 5, WARM: 6};
+var TYPE = {HELLO: 0, CONFIG: 1, COMMAND: 2, CHUNK: 3, ERROR: 4, ACK: 5, WARM: 6, LISTEN: 7, FINISH: 8, CANCEL: 9, HEARD: 10};
 var CHUNK_BYTES = 1800;
 var MAX_REPLY_BYTES = 8100;
 var TRUNCATED_SUFFIX = '\n[Reply truncated]';
