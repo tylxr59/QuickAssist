@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.6.1
+
+- Moved the transcription choice into the Home Assistant section of settings as a **Transcription** dropdown: **Phone dictation** or **Home Assistant (experimental)**. Your current choice carries over.
+- The speech-to-text server tip now appears only when Home Assistant transcription is selected, and **Show timing under replies** sits with the other watch options.
+
 ## 1.6.0
 
 - Added experimental **Transcribe with Home Assistant**: QuickAssist can stream the watch microphone straight to your voice assistant's speech-to-text instead of using Pebble's dictation, so Home Assistant starts working while you speak. Turn it on in settings. It needs watch firmware 4.44.3 or later and microphone permission, and uses Pebble's dictation if the phone refuses the microphone.

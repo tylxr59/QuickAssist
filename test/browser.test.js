@@ -178,6 +178,11 @@ test('form submit redirects to allowed localhost /close? target and rejects exte
     (function whenConnected(tries){
       if(document.getElementById('save').disabled&&tries<200){setTimeout(function(){whenConnected(tries+1);},20);return;}
       try {
+        var stream=document.getElementById('stream'), sttHint=document.getElementById('stt-hint');
+        if (stream.tagName !== 'SELECT' || stream.value !== '1' || sttHint.classList.contains('hidden')) throw new Error('Saved transcription choice not shown');
+        stream.value='0'; stream.dispatchEvent(new Event('change'));
+        if (!sttHint.classList.contains('hidden')) throw new Error('Speech-to-text tip shown for phone dictation');
+        stream.value='1'; stream.dispatchEvent(new Event('change'));
         document.getElementById('main-form').dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}));
         var redir = window.__redirected || '';
         if (redir.indexOf(${JSON.stringify(expectedPrefix)}) !== 0) throw new Error('Unexpected redirect: ' + redir);

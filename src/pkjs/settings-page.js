@@ -73,7 +73,10 @@ function buildHtml(settings, pipelines, options) {
     'var idleVal=document.getElementById("idle-val");' +
     'var streamEl=document.getElementById("stream");' +
     'var timingEl=document.getElementById("timing");' +
-    'streamEl.checked=INIT.stream;timingEl.checked=INIT.timing;' +
+    'var sttHint=document.getElementById("stt-hint");' +
+    'function showSttHint(){sttHint.classList.toggle("hidden",streamEl.value!=="1");}' +
+    'streamEl.value=INIT.stream?"1":"0";timingEl.checked=INIT.timing;showSttHint();' +
+    'streamEl.addEventListener("change",showSttHint);' +
     'var statusEl=document.getElementById("connection-status");' +
     'var emuWarn=document.getElementById("emu-warn");' +
     'var saveBtn=document.getElementById("save");' +
@@ -134,7 +137,7 @@ function buildHtml(settings, pipelines, options) {
       'ev.preventDefault();' +
       'if(!canSave()){statusEl.textContent="Connect and select an assistant before saving.";return;}' +
       'var c=creds();' +
-      'var payload={Url:c.url,Token:c.token,Pipeline:c.url&&c.token?select.value:"",IdleTimeout:Number(idleEl.value)||30,Stream:streamEl.checked?1:0,Timing:timingEl.checked?1:0};' +
+      'var payload={Url:c.url,Token:c.token,Pipeline:c.url&&c.token?select.value:"",IdleTimeout:Number(idleEl.value)||30,Stream:streamEl.value==="1"?1:0,Timing:timingEl.checked?1:0};' +
       'window.location.href=returnTarget()+encodeURIComponent(JSON.stringify(payload));' +
     '});' +
     'window.addEventListener("pagehide",cancelPending);' +
@@ -153,16 +156,15 @@ function buildHtml(settings, pipelines, options) {
     '<label for="token">Long-lived access token</label><input id="token" name="Token" type="password" autocomplete="off">' +
     '<button id="connect" type="button">Connect</button>' +
     '<div id="pipeline-wrap" class="hidden"><label for="pipeline">Voice assistant</label><select id="pipeline" name="Pipeline"></select></div>' +
+    '<label for="stream">Transcription</label>' +
+    '<select id="stream" name="Stream"><option value="0">Phone dictation</option><option value="1">Home Assistant (experimental)</option></select>' +
+    '<p class="hint">Home Assistant transcribes your voice as you speak, so replies come sooner. Your voice assistant needs speech-to-text, and the Pebble app must allow QuickAssist to use the watch microphone.</p>' +
+    '<p id="stt-hint" class="hint hidden">Recommended local speech-to-text without a GPU: Wyoming Whisper 3.13 or later, started with <code>--stt-library sherpa</code>. Adding <code>--sherpa-streaming</code> is faster still but mishears a little more.</p>' +
     '</div>' +
     '<div class="card">' +
     '<div class="row"><label for="idle">Close after inactivity</label><span id="idle-val">30 s</span></div>' +
     '<input id="idle" name="IdleTimeout" type="range" min="5" max="300" step="5" value="30">' +
     '<p class="hint">After a successful reply, QuickAssist closes when this time passes without a button press. Scrolling restarts the timer.</p>' +
-    '</div>' +
-    '<div class="card">' +
-    '<label class="check" for="stream"><input id="stream" name="Stream" type="checkbox">Transcribe with Home Assistant</label>' +
-    '<p class="hint">Experimental. Sends your voice to Home Assistant as you speak instead of transcribing it on your phone. Your assistant needs speech-to-text, and the Pebble app must allow QuickAssist to use the watch microphone.</p>' +
-    '<p class="hint">Recommended local speech-to-text without a GPU: Wyoming Whisper 3.13 or later, started with <code>--stt-library sherpa</code>. Adding <code>--sherpa-streaming</code> is faster still but mishears a little more.</p>' +
     '<label class="check" for="timing"><input id="timing" name="Timing" type="checkbox">Show timing under replies</label>' +
     '<p class="hint">Shows how long each reply took, so you can compare the two ways of transcribing.</p>' +
     '</div>' +

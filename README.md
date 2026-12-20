@@ -46,7 +46,7 @@ Commands run immediately after recognition without an extra confirmation prompt.
 
 ## Faster replies with Home Assistant transcription
 
-By default Pebble's dictation transcribes your voice. Turn on **Transcribe with Home Assistant** in settings to stream the watch microphone to your Assist pipeline instead. This is experimental and needs watch firmware 4.44.3 or later, a pipeline with speech-to-text, and microphone permission for QuickAssist in the Pebble app. If the phone refuses the microphone, QuickAssist uses Pebble's dictation.
+By default Pebble's dictation transcribes your voice. Set **Transcription** to **Home Assistant** in settings to stream the watch microphone to your Assist pipeline instead. This is experimental and needs watch firmware 4.44.3 or later, a pipeline with speech-to-text, and microphone permission for QuickAssist in the Pebble app. If the phone refuses the microphone, QuickAssist uses Pebble's dictation.
 
 Speech-to-text is usually the slowest step. For a local server without a GPU, we recommend the Parakeet-based engine in [Wyoming Whisper](https://github.com/rhasspy/wyoming-faster-whisper) 3.13 or later:
 
