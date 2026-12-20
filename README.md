@@ -62,7 +62,7 @@ Remove any `--model` option, which would override the engine's own model. Add `-
 | `--stt-library sherpa` | 2.5 s | 80 of 96 |
 | `--stt-library sherpa --sherpa-streaming` | 0.33 s | 72 of 96 |
 
-That CPU is old, so expect much lower times on a newer one. The clips were synthetic English voices with background noise and the watch's audio compression, so check accuracy with your own voice and device names.
+That CPU is old, so expect much lower times on a newer one. If Whisper already runs on a GPU, `sherpa` may not help, because this engine runs on the CPU: with Whisper `small` on a GTX 1650 and `sherpa` on a 24-thread Xeon E5-2697 v2, Whisper took 1.55 s and `sherpa` 1.62 s, while `--sherpa-streaming` took 0.23 s. The clips were synthetic English voices with background noise and the watch's audio compression, so check accuracy with your own voice and device names.
 
 Two more tips: press SELECT when you finish speaking to skip Home Assistant's 0.7-second silence check, and turn on **Prefer handling commands locally** in your voice assistant so device commands don't wait for an AI model. **Show timing under replies** shows where the time goes.
 

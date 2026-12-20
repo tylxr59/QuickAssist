@@ -162,7 +162,7 @@ function buildHtml(settings, pipelines, options) {
     '<div class="card">' +
     '<label class="check" for="stream"><input id="stream" name="Stream" type="checkbox">Transcribe with Home Assistant</label>' +
     '<p class="hint">Experimental. Sends your voice to Home Assistant as you speak instead of transcribing it on your phone. Your assistant needs speech-to-text, and the Pebble app must allow QuickAssist to use the watch microphone.</p>' +
-    '<p class="hint">Recommended local speech-to-text: Wyoming Whisper 3.13 or later, started with <code>--stt-library sherpa</code>. Adding <code>--sherpa-streaming</code> is faster still but mishears a little more.</p>' +
+    '<p class="hint">Recommended local speech-to-text without a GPU: Wyoming Whisper 3.13 or later, started with <code>--stt-library sherpa</code>. Adding <code>--sherpa-streaming</code> is faster still but mishears a little more.</p>' +
     '<label class="check" for="timing"><input id="timing" name="Timing" type="checkbox">Show timing under replies</label>' +
     '<p class="hint">Shows how long each reply took, so you can compare the two ways of transcribing.</p>' +
     '</div>' +
