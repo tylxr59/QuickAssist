@@ -232,39 +232,55 @@ static void heard(char *text) {
 }
 // Launch with Home Assistant transcription on, through to live audio being passed on.
 static void begin_stream(void) {
-  reset(); s_stream_wanted = true; start_automatic(NULL); assert(mic_starts == 0);
+  reset(); s_stream_wanted = true; start_automatic(NULL); assert(mic_starts == 1 && listens == 0);
   stream_config(1, true, true); stream_started(NULL);
   assert(s_streaming && s_stream_sent && listens == 1 && starts == 0);
 }
 static void stream_tests(void) {
-  // The phone refuses the microphone before the companion runs, so it opens only after CONFIG.
-  // LISTEN then needs live audio and a free outbox, and is sent once.
-  reset(); s_stream_wanted = true; start_automatic(NULL); deadline(15000);
-  assert(mic_starts == 0 && starts == 0 && s_stream_pending && !s_listening);
-  select_click(NULL, NULL); assert(mic_starts == 0 && s_stream_pending);
-  stream_config(7, true, false); assert(mic_starts == 1 && listens == 0 && s_listening && !s_stream_pending);
-  select_click(NULL, NULL); assert(finishes == 0 && mic_active);
-  outbox_busy = true; stream_started(NULL); assert(listens == 0);
-  outbox_busy = false; outbox_sent(NULL, NULL); assert(listens == 1 && last_listen_rev == 7 && last_deadline == MAX_LISTEN_MS);
+  // The microphone opens at launch, but LISTEN needs live audio, the current CONFIG and a free outbox.
+  reset(); s_stream_wanted = true; start_automatic(NULL);
+  assert(mic_starts == 1 && starts == 0 && s_listening);
+  stream_started(NULL); select_click(NULL, NULL); assert(listens == 0 && finishes == 0 && mic_active);
+  stream_config(7, true, false); assert(listens == 1 && last_listen_rev == 7 && last_deadline == MAX_LISTEN_MS);
   stream_config(7, true, false); outbox_sent(NULL, NULL); assert(listens == 1 && mic_active && mic_starts == 1);
-  // A pending start dies with the wait for the companion: timeout, disconnect, or unready settings.
-  reset(); s_stream_wanted = true; start_automatic(NULL); deadline(15000); advance(15000);
-  assert(strstr(shown, "Phone companion unavailable") != NULL); stream_config(1, true, false); assert(mic_starts == 0);
-  reset(); s_stream_wanted = true; start_automatic(NULL); bt_handler(false); bt_handler(true); stream_config(1, true, false); assert(mic_starts == 0);
-  reset(); s_stream_wanted = true; start_automatic(NULL); config(false, 1); stream_config(2, true, false); assert(mic_starts == 0);
-  // Waiting for the companion is part of the measured time.
-  reset(); s_stream_wanted = true; start_automatic(NULL); advance(900); stream_config(1, true, true); stream_started(NULL);
-  advance(1100); heard("hi"); reply_chunk_text(0, true, "Ok"); assert(strstr(shown, "2.0s, text 2.0s") != NULL);
+  reset(); s_stream_wanted = true; start_automatic(NULL); stream_config(1, true, false);
+  outbox_busy = true; stream_started(NULL); assert(listens == 0);
+  outbox_busy = false; outbox_sent(NULL, NULL); assert(listens == 1);
+
+  // The phone refuses outright until it has registered the companion, so CONFIG earns one more try.
+  reset(); s_stream_wanted = true; start_automatic(NULL); mic_active = false; advance(100);
+  stream_stopped(MicStreamStopReasonPhone, NULL);
+  assert(s_stream_pending && !s_stream_blocked && starts == 0);
+  select_click(NULL, NULL); assert(mic_starts == 1 && hellos == 0);
+  advance(800); stream_config(1, true, true); assert(mic_starts == 2 && !s_stream_pending);
+  stream_started(NULL); assert(listens == 1);
+  advance(1100); heard("hi"); reply_chunk_text(0, true, "Ok"); assert(strstr(shown, "mic 0.9 ") != NULL);
+  // A second refusal is final and uses the phone, without an old deadline cutting dictation short.
+  reset(); s_stream_wanted = true; start_automatic(NULL); mic_active = false; stream_stopped(MicStreamStopReasonPhone, NULL);
+  stream_config(1, true, false); mic_active = false; stream_stopped(MicStreamStopReasonPhone, NULL);
+  assert(s_stream_blocked && starts == 1 && s_listening && !s_timer);
+  advance(15000); assert(s_listening && stops == 0);
+  // A pending retry dies with the wait for the companion: timeout, disconnect, or unready settings.
+  for (int i = 0; i < 3; i++) {
+    reset(); s_stream_wanted = true; start_automatic(NULL); mic_active = false; stream_stopped(MicStreamStopReasonPhone, NULL);
+    if (i == 0) { advance(15000); assert(strstr(shown, "Phone companion unavailable") != NULL); }
+    if (i == 1) { bt_handler(false); bt_handler(true); }
+    if (i == 2) config(false, 1);
+    stream_config(2, true, false); assert(mic_starts == 1 && !s_listening);
+  }
 
   // Home Assistant hears the end of speech; the transcript, then the reply with its timing, follow.
   begin_stream(); advance(2000); heard("");
   assert(!mic_active && s_busy && !s_listening && finishes == 0 && cancels == 0);
   advance(500); heard("turn on lamp"); assert(strcmp(shown, "turn on lamp") == 0);
   advance(1200); reply_chunk_text(0, true, "Done");
-  assert(s_complete && pulses == 1 && strcmp(shown, "Done\n\nHA 3.7s, text 2.5s") == 0);
+  assert(s_complete && pulses == 1 && strcmp(shown, "Done\n\nHA 1.7s after you\nmic 0.0 text 0.5") == 0);
   advance(1000); select_click(NULL, NULL); assert(mic_starts == 2 && s_streaming && warms == 1);
 
-  // The middle button ends speech explicitly, once, even while the outbox is busy.
+  // A clock change mid-command hides the timing rather than showing nonsense.
+  begin_stream(); advance(5000); heard("hi"); now -= 3000; reply_chunk_text(0, true, "Done");
+  assert(strcmp(shown, "Done") == 0);
+  // Pressing the middle button ends speech at once, and only once, even while the outbox is busy.
   begin_stream(); outbox_busy = true; select_click(NULL, NULL);
   assert(!mic_active && s_busy && finishes == 0);
   select_click(NULL, NULL); outbox_busy = false; outbox_sent(NULL, NULL); outbox_sent(NULL, NULL);
@@ -287,7 +303,7 @@ static void stream_tests(void) {
   assert(s_stream_blocked && starts == 1 && s_listening && !s_streaming);
   advance(3000); dictation_result(NULL, 0, "hello", NULL);
   advance(1000); reply_chunk_text(0, true, "Hi");
-  assert(commands == 1 && strcmp(shown, "Hi\n\nPhone 4.0s, text 3.0s") == 0);
+  assert(commands == 1 && strcmp(shown, "Hi\n\nPhone 4.0s\ntext 3.0") == 0);
   select_click(NULL, NULL); assert(mic_starts == 1 && starts == 2);
   reset(); s_stream_wanted = true; start_automatic(NULL); stream_config(1, true, false); bt_connected = false; mic_active = false;
   stream_stopped(MicStreamStopReasonPhone, NULL); assert(starts == 0 && !s_stream_blocked && !s_listening);

@@ -44,6 +44,28 @@ Requires a Pebble Time 2 (`emery`), working Pebble dictation, and a Home Assista
 
 Commands run immediately after recognition without an extra confirmation prompt.
 
+## Faster replies with Home Assistant transcription
+
+By default Pebble's dictation transcribes your voice. Turn on **Transcribe with Home Assistant** in settings to stream the watch microphone to your Assist pipeline instead. This is experimental and needs watch firmware 4.44.3 or later, a pipeline with speech-to-text, and microphone permission for QuickAssist in the Pebble app. If the phone refuses the microphone, QuickAssist uses Pebble's dictation.
+
+Speech-to-text is usually the slowest step. For a local server without a GPU, we recommend the Parakeet-based engine in [Wyoming Whisper](https://github.com/rhasspy/wyoming-faster-whisper) 3.13 or later:
+
+```sh
+--language en --stt-library sherpa
+```
+
+Remove any `--model` option, which would override the engine's own model. Add `--sherpa-streaming` to transcribe while you speak. That is faster still, but it misheard more commands in our tests:
+
+| Engine | Time to text after speech, same 8-core CPU | Commands exactly right |
+|---|---|---|
+| Whisper `small` | 16 s | 79 of 96 |
+| `--stt-library sherpa` | 2.5 s | 80 of 96 |
+| `--stt-library sherpa --sherpa-streaming` | 0.33 s | 72 of 96 |
+
+That CPU is old, so expect much lower times on a newer one. The clips were synthetic English voices with background noise and the watch's audio compression, so check accuracy with your own voice and device names.
+
+Two more tips: press SELECT when you finish speaking to skip Home Assistant's 0.7-second silence check, and turn on **Prefer handling commands locally** in your voice assistant so device commands don't wait for an AI model. **Show timing under replies** shows where the time goes.
+
 ## Privacy and troubleshooting
 
 QuickAssist has no backend of its own; your phone talks directly to Home Assistant and stores your URL/token locally in Pebble companion storage.

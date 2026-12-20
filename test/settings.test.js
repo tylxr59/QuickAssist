@@ -796,5 +796,15 @@ test('audio that goes quiet cancels the command even if every stop message is lo
   h.mic([2]); h.listen(701); assert.equal(h.ops.at(-1).command.audio.claimed, true);
   // FINISH without a stop event still completes the command shortly after the last audio.
   const f = streamHarness(); f.mic([1]); f.listen(800); const end = f.collect(f.ops.at(-1));
-  f.finish(800); assert.deepEqual(end, [[1]]); f.timers.advance(500); assert.deepEqual(end, [[1], null]);
+  f.finish(800); assert.deepEqual(end, [[1]]); f.timers.advance(1000); assert.deepEqual(end, [[1], null]);
+  // A microphone known to be off needs only a short wait for FINISH before the command is dropped.
+  const off = streamHarness(); off.mic([1]); off.listen(900); off.micStop(); off.timers.advance(1000);
+  assert.match(off.sent.at(-1).Text, /interrupted/);
+  // The wait starts when the stop arrives, so a stalled link cannot drop a FINISH right behind it.
+  const late = streamHarness(); late.mic([1]); late.listen(920); const lateGot = late.collect(late.ops.at(-1));
+  late.timers.advance(2000); late.micStop(); late.timers.advance(900); late.finish(920); assert.deepEqual(lateGot, [[1], null]);
+  // After FINISH only the transcript is worth sending; an empty HEARD would hold up the reply.
+  const quick = streamHarness(); quick.mic([1]); quick.listen(950); const command = quick.ops.at(-1).command;
+  quick.finish(950); quick.micStop(); command.onHeard(''); command.onHeard('hi');
+  assert.deepEqual(quick.sent.filter(m => m.Type === 10).map(m => m.Text), ['hi']);
 });

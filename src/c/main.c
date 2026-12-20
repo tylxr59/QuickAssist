@@ -32,12 +32,12 @@ static bool s_can_up, s_can_down;
 // Home Assistant transcription: the phone companion forwards live microphone audio.
 static bool s_stream_wanted;   // Phone setting, remembered so the next launch can listen right away.
 static bool s_stream_blocked;  // The phone refused the microphone; use phone dictation until relaunch.
-static bool s_stream_pending;  // Waiting for the companion before opening the microphone.
+static bool s_stream_pending;  // The phone refused before the companion was up; try again on CONFIG.
 static bool s_streaming, s_stream_live, s_stream_sent;
 static uint8_t s_control;      // FINISH or CANCEL waiting for the outbox.
 static uint32_t s_control_request;
 static bool s_show_timing, s_via_ha;
-static uint32_t s_listen_at, s_text_at;
+static uint32_t s_listen_at, s_live_at, s_end_at, s_text_at;
 
 static void user_activity(ClickRecognizerRef recognizer, void *context);
 
@@ -67,11 +67,11 @@ static void draw_controls(Layer *layer, GContext *ctx) {
     graphics_fill_circle(ctx, GPoint(33, voice_y + 10), 1);
     return;
   }
+  if (s_streaming) return; // The system draws its own microphone badge here.
   if (s_busy || !s_received_config) {
     for (int x = 23; x <= 43; x += 10) graphics_fill_circle(ctx, GPoint(x, voice_y), 2);
     return;
   }
-  if (s_streaming) return; // The system draws its own microphone badge here.
   const int heights[] = {6, 16, 26, 12, 20, 8};
   for (unsigned int i = 0; i < ARRAY_LENGTH(heights); i++) {
     graphics_fill_rect(ctx, GRect(18 + i * 6, voice_y - heights[i] / 2, 4, heights[i]), 2, GCornersAll);
@@ -301,32 +301,31 @@ static void send_listen(void) {
 static void stream_started(void *context) {
   if (!s_streaming) return;
   s_stream_live = true;
+  s_live_at = now_ms();
   show("Speak now.\nPress the middle button when you're done."); footer("Listening…");
   send_listen();
 }
 static void stream_stopped(MicStreamStopReason reason, void *context) {
   if (!s_streaming) return;
   bool refused = !s_stream_live && reason == MicStreamStopReasonPhone;
+  bool heard_some = s_stream_sent;
   end_listening(true);
   if (refused && connection_service_peek_pebble_app_connection()) {
+    // At launch the phone can refuse simply because the companion is not registered yet.
+    if (!s_received_config) { s_stream_pending = true; return; }
     // Permission not granted yet, or the phone app is too old to stream.
     s_stream_blocked = true;
+    cancel_timer();
     dictate();
     return;
   }
   s_initial_launch = false;
   cancel_timer(); advance_request_id();
-  show("Listening was interrupted. If you had finished speaking, check Home Assistant before trying again.");
+  show(heard_some ? "Listening was interrupted. If you had finished speaking, check Home Assistant before trying again." : "Listening was interrupted. Press the middle button to try again.");
   footer(s_received_config ? "Speak" : "Reconnect");
 }
 static bool start_stream(void) {
   if (!s_stream_wanted || s_stream_blocked) return false;
-  if (!s_received_config) {
-    // The phone refuses the microphone outright until the companion is running, and CONFIG proves it is.
-    s_stream_pending = true;
-    show("Getting the microphone ready…"); footer("Wait to speak");
-    return true;
-  }
   if (mic_stream_to_phone_start((MicStreamHandlers){.started = stream_started, .stopped = stream_stopped}, NULL) != MicStreamStartOk) return false;
   s_streaming = s_listening = s_auto_started = true;
   s_stream_live = s_stream_sent = false;
@@ -337,6 +336,7 @@ static bool start_stream(void) {
 // Speech is over, so the command may run from here on.
 static void start_processing(void) {
   end_listening(false);
+  s_end_at = s_text_at = now_ms();
   s_busy = true; s_complete = false; s_initial_launch = false;
   show("Transcribing…"); footer("Thinking…");
   deadline(80000);
@@ -349,7 +349,7 @@ static void dictate(void) {
   s_complete = false; s_uncertain = false;
   if (s_disconnected) { show("Phone disconnected. Check Bluetooth and press the middle button to retry."); footer("Reconnect"); return; }
   if (s_received_config && !s_ready) { show("Open QuickAssist settings on your phone to connect your voice assistant."); return; }
-  // Time spent waiting for the companion counts, so both paths are measured from the same point.
+  // A retry after an early refusal still counts from the first attempt.
   if (!s_stream_pending) s_listen_at = now_ms();
   s_stream_pending = false;
   s_text_at = s_listen_at;
@@ -409,14 +409,20 @@ static void dictation_result(DictationSession *session, DictationSessionStatus s
     deadline(15000);
   }
 }
-// Compares both transcription paths from the moment listening was requested.
+// Shows where the time went. Only Home Assistant transcription knows when the microphone opened and
+// when speech ended, so those lines start from the end of speech.
 static void append_timing(void) {
   if (!s_show_timing) return;
-  uint32_t total = now_ms() - s_listen_at, text = s_text_at - s_listen_at;
-  if (total < text) return;
+  uint32_t now = now_ms();
+  // The phone can set the watch's clock mid-command, which would make these differences nonsense.
+  if (s_via_ha ? s_live_at < s_listen_at || s_end_at < s_live_at || s_text_at < s_end_at || now < s_text_at
+               : s_text_at < s_listen_at || now < s_text_at) return;
   char line[64];
-  int len = snprintf(line, sizeof(line), "\n\n%s %u.%us, text %u.%us", s_via_ha ? "HA" : "Phone",
-      (unsigned)(total / 1000), (unsigned)(total % 1000 / 100), (unsigned)(text / 1000), (unsigned)(text % 1000 / 100));
+  #define TENTHS(ms) (unsigned)((ms) / 1000), (unsigned)((ms) % 1000 / 100)
+  int len = s_via_ha
+      ? snprintf(line, sizeof(line), "\n\nHA %u.%us after you\nmic %u.%u text %u.%u", TENTHS(now - s_end_at), TENTHS(s_live_at - s_listen_at), TENTHS(s_text_at - s_end_at))
+      : snprintf(line, sizeof(line), "\n\nPhone %u.%us\ntext %u.%u", TENTHS(now - s_listen_at), TENTHS(s_text_at - s_listen_at));
+  #undef TENTHS
   if (len <= 0 || (size_t)len >= sizeof(line) || s_reply_len + len > MAX_REPLY) return;
   memcpy(s_reply + s_reply_len, line, len + 1);
   s_reply_len += len;
@@ -427,7 +433,7 @@ static void select_click(ClickRecognizerRef recognizer, void *context) {
     queue_control(FINISH);
     return;
   }
-  if (s_busy || s_listening || s_has_pending || !s_session) return;
+  if (s_busy || s_listening || s_has_pending || s_stream_pending || !s_session) return;
   if (!connection_service_peek_pebble_app_connection()) { bt_handler(false); return; }
   s_disconnected = false; s_initial_launch = false;
   if (!s_received_config) { send_hello(); deadline(15000); }
@@ -520,6 +526,8 @@ static void inbox(DictionaryIterator *it, void *context) {
     }
     if (!s_ready) { show(has_text ? msg_text : "Configure QuickAssist on your phone."); footer("Set up on phone"); }
     else if (s_has_pending) { deadline(15000); send_pending(); }
+    else if (s_streaming && !s_stream_wanted) { end_listening(false); dictate(); }
+    else if (s_streaming) { deadline(15000); send_listen(); }
     else if (s_stream_pending) dictate();
     else if (s_listening) footer("Listening…");
     else if (s_initial_launch && !s_auto_started && !s_start_timer) { footer("Speak"); s_start_timer = app_timer_register(10, start_automatic, NULL); }

@@ -146,7 +146,8 @@ test('existing mobile settings reconnect in place, escape script tags, validate 
     };
   </script>`;
   const scenario = `<script>
-    setTimeout(function(){
+    (function whenConnected(tries){
+      if(document.getElementById('save').disabled&&tries<200){setTimeout(function(){whenConnected(tries+1);},20);return;}
       try {
         var select=document.querySelector('select'), save=document.querySelector('button[type=submit]');
         if(select.value!=='p1'||save.disabled)throw new Error('Saved assistant not restored after connection');
@@ -154,7 +155,7 @@ test('existing mobile settings reconnect in place, escape script tags, validate 
         if(save.disabled)throw new Error('Cannot clear saved credentials');
         document.body.textContent='ONBOARDING_PASS';
       }catch(e){document.body.textContent='ONBOARDING_FAIL: '+e.message;}
-    },100);
+    })(0);
   </script>`;
   runRenderedPage(page, mock, scenario, '?return_to=' + encodeURIComponent('https://evil.test/steal?'));
 });
@@ -174,7 +175,8 @@ test('form submit redirects to allowed localhost /close? target and rejects exte
     };
   </script>`;
   const checkTarget = (expectedPrefix) => `<script>
-    setTimeout(function(){
+    (function whenConnected(tries){
+      if(document.getElementById('save').disabled&&tries<200){setTimeout(function(){whenConnected(tries+1);},20);return;}
       try {
         document.getElementById('main-form').dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}));
         var redir = window.__redirected || '';
@@ -183,7 +185,7 @@ test('form submit redirects to allowed localhost /close? target and rejects exte
         if (payload.Url !== 'https://ha.test' || payload.Token !== 'secret' || payload.Pipeline !== 'p1' || payload.IdleTimeout !== 60 || payload.Stream !== 1 || payload.Timing !== 0) throw new Error('Bad payload');
         document.body.textContent='ONBOARDING_PASS';
       }catch(e){document.body.textContent='ONBOARDING_FAIL: '+e.message;}
-    },100);
+    })(0);
   </script>`;
   runRenderedPage(instrumented, mock, checkTarget('http://localhost:54321/close?'), '?return_to=' + encodeURIComponent('http://localhost:54321/close?'));
   runRenderedPage(instrumented, mock, checkTarget('pebblejs://close#'), '?return_to=' + encodeURIComponent('https://evil.test/close?'));

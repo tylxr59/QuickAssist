@@ -54,7 +54,9 @@ var pipelineRemovalRef = null;
 // feed: newest microphone recording. listening: the spoken command using one, until speech ends.
 var feed = null, listening = null;
 // Chunks arrive about every 100 ms, so a gap this long means the microphone is off.
-var AUDIO_QUIET_MS = 3000, AUDIO_FINISH_QUIET_MS = 500;
+var AUDIO_QUIET_MS = 3000;
+// Once it is known to be off, only a FINISH or the last chunk can still be on its way.
+var AUDIO_STOPPED_MS = 1000;
 function recordRejectedCommand(sid, id) {
   if (sid <= evictedSessionFloor) return;
   var prev = rejectedSessionMax[sid] || 0;
@@ -273,7 +275,8 @@ function settleAudio() {
   var l = listening;
   if (!l) return;
   timers.clear(l.timer);
-  var left = (l.finish ? AUDIO_FINISH_QUIET_MS : AUDIO_QUIET_MS) - (Date.now() - l.feed.lastAt);
+  var left = l.feed.stopped && !l.finish ? AUDIO_STOPPED_MS - (Date.now() - l.feed.stoppedAt)
+    : (l.finish ? AUDIO_STOPPED_MS : AUDIO_QUIET_MS) - (Date.now() - l.feed.lastAt);
   if (l.finish && (l.feed.stopped || left <= 0)) { stopListening(); l.feed.end(); return; }
   if (left > 0) { l.timer = timers.set(settleAudio, left); return; }
   abandonListening();
@@ -391,12 +394,14 @@ function listen(id, sessionId) {
   if (!current || current.claimed || current.overflow) { sendError(id, sessionId, 'No audio arrived from the watch. Press the middle button to try again.'); return; }
   var gen = generation, heard = null;
   current.claimed = true;
-  listening = {id: id, sessionId: sessionId, feed: current, finish: false, timer: null};
+  var own = listening = {id: id, sessionId: sessionId, feed: current, finish: false, timer: null};
   run(id, sessionId, {
     audio: current,
     onHeard: function(text) {
       if (gen !== generation) return;
       stopListening();
+      // After FINISH the watch already knows speech is over, so an empty HEARD would only delay the reply.
+      if (!text && own.finish) return;
       text = text ? protocol.chunks(text, 1000)[0] : '';
       if (text === heard) return;
       heard = text;
@@ -436,7 +441,7 @@ Pebble.addEventListener('audiostreamstart', function() { feed = new audio.Feed()
 Pebble.addEventListener('audiostream', function(e) { if (feed) { feed.lastAt = Date.now(); feed.write(e.data); } });
 Pebble.addEventListener('audiostreamstop', function() {
   if (!feed) return;
-  feed.stopped = true;
+  feed.stopped = true; feed.stoppedAt = Date.now();
   if (listening && listening.feed === feed) settleAudio();
 });
 Pebble.addEventListener('appmessage', function(e) {
