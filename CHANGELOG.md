@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.6.0
+
+- Added experimental **Transcribe with Home Assistant**: QuickAssist can stream the watch microphone straight to your voice assistant's speech-to-text instead of using Pebble's dictation, so Home Assistant starts working while you speak. Turn it on in settings. It needs watch firmware 4.44.3 or later and microphone permission, and uses Pebble's dictation if the phone refuses the microphone.
+- Press the middle button when you finish speaking to skip Home Assistant's silence check.
+- Cancels the command in Home Assistant if a notification, leaving the app or a lost connection interrupts you, so half a sentence never runs.
+- Added **Show timing under replies**, which shows how long each step took.
+- Added speech-to-text recommendations for faster local servers to the README and settings page.
+
 ## 1.5.0
 
 - Sped up command responses by pre-warming and reusing the Home Assistant WebSocket connection during dictation and follow-ups, with automatic idle teardown to save phone battery.
